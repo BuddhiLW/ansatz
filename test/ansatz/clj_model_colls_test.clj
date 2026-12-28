@@ -47,6 +47,13 @@
 
 (defn- big-map [] (zipmap (map #(keyword (str "k" %)) (range 10)) (range 10)))
 
+(deftest set-invocation-has-no-default-arity
+  (is (thrown? clojure.lang.ArityException (apply #{1} [1 2])))
+  (is (= 1 (run-op "CljM.invoke" #{1} 1)))
+  (is (= :none (run-op "CljM.invoke3" #{1} 1 2)))
+  (is (= :none (run-op "CljM.invoke3" #{1} 0 2)))
+  (is (= 2 (run-op "CljM.invoke3" {1 3} 0 2))))
+
 (deftest ops-at-runtime
   (doseq [[k args expected]
           [["CljM.seq" [[]] nil] ["CljM.seq" ['(1 2)] '(1 2)] ["CljM.first" [{:a 1}] [:a 1]]
@@ -63,6 +70,30 @@
           [["CljM.str" [1 :a nil "s" \c -12] "1:asc-12"] ["CljM.merge" [nil false] nil] ["CljM.merge" [5] 5]
            ["CljM.max" [3 9 2] 9] ["CljM.max" ["a"] "a"] ["CljM.concat" [[1] '(2)] (seq [1 2])]]]
     (is (m/strict= expected (apply run-args k args)) (str k " " (pr-str args)))))
+
+(deftest map-entries
+  (let [e (first {:a 1})]
+    (testing "a map entry is its own value: map-entry?, key and val tell it from the vector [k v]"
+      (doseq [[k args expected]
+              [["CljM.first" [{:a 1}] e] ["CljM.mapEntryQ" [e] true] ["CljM.mapEntryQ" [[:a 1]] false]
+               ["CljM.mapEntryQ" [(first {:a 1 :b 2})] true]
+               ["CljM.key" [e] :a] ["CljM.val" [e] 1] ["CljM.key" [[:a 1]] :none] ["CljM.val" [nil] :none]
+               ["CljM.findV" [{:a 1 :b 2} :b] (find {:a 1 :b 2} :b)] ["CljM.findV" [{:a 1} :z] nil]
+               ["CljM.findV" [nil :a] nil] ["CljM.findV" [[5 6] 1] (find [5 6] 1)] ["CljM.findV" [#{1} 1] :none]
+               ["CljM.empty" [e] nil] ["CljM.empty" [[1]] []] ["CljM.empty" [{:a 1}] {}] ["CljM.empty" [#{1}] #{}]
+               ["CljM.empty" ['(1)] ()] ["CljM.empty" [(map inc [1])] ()] ["CljM.empty" ["s"] nil] ["CljM.empty" [nil] nil]]]
+        (let [r (apply run-op k args)]
+          (is (m/strict= expected r) (str k " " (pr-str args)))
+          (is (= (map-entry? expected) (map-entry? r)) (str k " " (pr-str args) ": map entry")))))
+    (testing "every op that does not name a map entry treats it as the vector [k v]"
+      (doseq [[k args expected]
+              [["CljM.vectorQ" [e] true] ["CljM.mapQ" [e] false] ["CljM.count" [e] 2] ["CljM.nth" [e 1] 1]
+               ["CljM.get" [e 0] :a] ["CljM.conj1" [e 2] [:a 1 2]] ["CljM.assoc" [e 0 :b] [:b 1]]
+               ["CljM.eq" [e [:a 1]] true] ["CljM.seq" [e] (seq [:a 1])] ["CljM.conj1" [{} e] {:a 1}]
+               ["CljM.invoke" [e 0] :a]]]
+        (let [r (apply run-op k args)]
+          (is (m/strict= expected r) (str k " " (pr-str args)))
+          (is (not (map-entry? r)) (str k " " (pr-str args) ": no map entry")))))))
 
 (deftest hash-order-taint
   (testing "a seq over a hash-ordered collection has its elements but no order"
@@ -94,6 +125,36 @@
       (is (instance? clojure.lang.PersistentArrayMap m))))
   (testing "a small map is an array map: its iteration order is known"
     (is (= '(:b :a) (run-op "CljM.keys" (array-map :b 1 :a 2))))))
+
+(deftest string-emptiness-without-enumerating-utf16
+  (doseq [s ["" "a" "😀" "a😀"]]
+    (is (= (empty? s) (run-op "CljM.emptyQ" s))))
+  (is (= :none (run-op "CljM.seq" "😀")))
+  (is (= :none (run-op "CljM.count" "😀")))
+  (doseq [[form outcome] '[[(if (seq "😀") x 2) :agree]
+                           [(if (seq "") 1 x) :agree]
+                           [(let [s (seq "😀")] (if s x 2)) :agree]
+                           [(if (and (seq "😀") (pos? x)) 1 2) :agree]
+                           [(if (or (seq "😀") (first 1)) x 2) :agree]
+                           [(if (and x (or (seq "") (seq "😀"))) x 2) :agree]
+                           [(let [s (seq "😀")] (if (and s x) x 2)) :agree]
+                           [(when-let [s (seq "😀")] x) :agree]
+                           [(when-let [s (seq "😀")] s) :no-claim]
+                           [(or (seq "😀") x) :no-claim]
+                           [(and x (seq "😀")) :no-claim]
+                           [(if (and (seq "😀") (first (seq "😀"))) x 2) :no-claim]
+                           [(let [s (seq "😀")] (if s s x)) :no-claim]]]
+    (let [row {:id :showcase/seq-test :form form :params '[[x :int]]}
+          {:keys [counts]} (cc/run-model-row row)]
+      (is (zero? (:model-bug counts)) (pr-str form))
+      (is (pos? (get counts outcome)) (pr-str form)))))
+
+(deftest opaque-bind-continuations-preserve-sequence-values
+  (let [hook (fn [& _] (fn [[s]] (list 'Option.bind (list 'Option.some s) 'opaqueModel)))
+        body (:body (tr/translate '(fn [x] (let [s (seq x)] (run-op s)))
+                                  'ansatz.clj-model-colls-test nil {:call-var hook}))]
+    (is (= 'CljM.seq (first (second body))))
+    (is (= 'opaqueModel (last (last (last body)))))))
 
 (deftest functions-are-a-second-sort
   (testing "higher-order calls take Lean lambdas; values in function position are invoked"
@@ -134,3 +195,15 @@
     (is (some #(= "java.lang.ArithmeticException" (get-in % [:clojure :threw])) witnesses)))
   (is (= [1 2 2 0] (mapv code ["a" "b" "c" "z"])))
   (is (= :conforming (:status (cc/check-model! 'code :runs 30)))))
+
+(deftest keys-and-vals-project-entry-seqs
+  (let [m (array-map :a 3 :b 1 :c 2)
+        entries (reverse (sort-by val m))]
+    (doseq [[op project] [["CljM.keys" keys] ["CljM.vals" vals]]]
+      (doseq [input [m (seq m) entries (take 1 entries) () nil]]
+        (is (= (project input) (run-op op input))))
+      (is (= :none (run-op op [[1 2]])))
+      (is (= :none (run-op op (list (first entries) [:not :entry]))))
+      (let [unordered (assoc (m/edn->cljv (seq m)) 1 false)
+            result (:some (m/opt-value ((m/model-fn op) unordered)))]
+        (is (false? (second result)))))))

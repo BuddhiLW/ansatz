@@ -18,6 +18,9 @@
 --   {"kind":"extern","name":"Nat.add"}               -- @[extern] (externally implemented)
 --   {"kind":"impl","name":"f","target":"g"}          -- @[implemented_by] f g
 --   {"kind":"class","name":"BEq"}                    -- classExtension identity
+--   {"kind":"unification-hint","name":"hint…"}       -- a global @[unification_hint] declaration
+--   {"kind":"default-instance","name":"instHAdd","target":"HAdd","prio":1000}
+--                                                    -- @[default_instance] (instance, class, priority)
 import Lean
 open Lean Meta Compiler
 
@@ -65,8 +68,24 @@ def dumpAttrs : CoreM Unit := do
     match entry with
     | .global e => emit "csimp" e.fromDeclName (some e.toDeclName)
     | .scoped _ _ => excludedCSimp.modify (· + 1)
+  -- Meta/UnificationHint.lean unificationHintExtension: the hint declaration of each global
+  -- @[unification_hint] entry, in module order (the order addImportedFn inserts them).
+  -- The consumer recomputes the DiscrTree keys from the declaration.
+  let excludedHints ← IO.mkRef (0 : Nat)
+  foldModuleEntries unificationHintExtension.ext fun entry => do
+    match entry with
+    | .global e => emit "unification-hint" e.val
+    | .scoped _ _ => excludedHints.modify (· + 1)
+  -- Meta/Instances.lean defaultInstanceExtension (v4.36.0): a SimplePersistentEnvExtension of
+  -- {className, instanceName, priority}; `default_instance` is global-only (throwAttrMustBeGlobal).
+  -- Module order: the consumer replays addDefaultInstanceEntry, which conses each entry onto its
+  -- class's list, so getDefaultInstances returns the latest registration first.
+  let env ← getEnv
+  for modIdx in [0:env.header.moduleNames.size] do
+    for e in defaultInstanceExtension.getModuleEntries env modIdx do
+      emit "default-instance" e.instanceName (target := some e.className) (prio := some e.priority)
   let stderr ← IO.getStderr
-  stderr.putStrLn s!"dump_attrs: excluded scoped simp={← excludedSimp.get}, csimp={← excludedCSimp.get}"
+  stderr.putStrLn s!"dump_attrs: excluded scoped simp={← excludedSimp.get}, csimp={← excludedCSimp.get}, unification_hint={← excludedHints.get}"
   -- Class.lean:classExtension includes classes with no registered instances.
   -- Consume the raw imported class inventory, as for the global simp entries.
   foldModuleEntries classExtension fun entry => emit "class" entry.name

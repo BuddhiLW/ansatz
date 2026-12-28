@@ -736,20 +736,16 @@
                                                 (dsimp [dpre_set -Nat.pred_le] at h)))
                          no-attr))))))
 
-(deftest an-inverse-member-resolves-a-derived-declaration
-  ;; a legacy Init without Nat.ble_eq: registering `← Nat.ble_eq` derives it, as an explicit
-  ;; `simp only [← Nat.ble_eq]` does (simp/ensure-derivable)
+(deftest an-inverse-member-of-an-init-theorem
+  ;; `attribute [s ←] Nat.ble_eq`: Init's theorem (a bundle root, Lean v4.36.0
+  ;; Init/Data/Nat/Basic.lean), registered inverted, rewrites `x ≤ y` to `Nat.ble x y = true`
   (let [ble-eq (ansatz.kernel.name/from-string "Nat.ble_eq")
-        legacy (reduce (fn [env ^ansatz.kernel.ConstantInfo ci]
-                         (if (= ble-eq (.name ci)) env (ansatz.kernel.env/add-constant env ci)))
-                       (ansatz.kernel.env/empty-env) (.allConstants ^ansatz.kernel.Env (a/env)))
-        legacy (-> legacy (ax* "ArgL.a" nat) (ax* "ArgL.b" nat))
-        _ (is (nil? (ansatz.kernel.env/lookup legacy ble-eq)))
-        env (ansatz.attrs/add-to-simp-set legacy "s" [{:name "Nat.ble_eq" :inv true}])
+        env (-> (a/env) (ax* "ArgL.a" nat) (ax* "ArgL.b" nat))
+        _ (is (some? (ansatz.kernel.env/lookup env ble-eq)))
+        env (ansatz.attrs/add-to-simp-set env "s" [{:name "Nat.ble_eq" :inv true}])
         le (ansatz.kernel.expr/app* (ansatz.kernel.expr/const' (ansatz.kernel.name/from-string "LE.le") [ansatz.kernel.level/zero])
                                     nat (k "instLENat") (k "ArgL.a") (k "ArgL.b"))
         [ps _] (ansatz.tactic.proof/start-proof env le)]
-    (is (some? (ansatz.kernel.env/lookup env ble-eq)))
     (is (= (ansatz.kernel.expr/app* (ansatz.kernel.expr/const' (ansatz.kernel.name/from-string "Eq") [(ansatz.kernel.level/succ ansatz.kernel.level/zero)])
                                     (k "Bool")
                                     (ansatz.kernel.expr/app* (k "Nat.ble") (k "ArgL.a") (k "ArgL.b"))
@@ -809,3 +805,10 @@
                            (= Nat (ite (= Nat 1 2) a b) b) (simp))))
   (is (proves? '(a/theorem ite-simp-all [x :- Nat, a :- Nat, b :- Nat, h :- (= Nat (ite (= Nat x x) a b) b)]
                            (= Nat a b) (simp_all)))))
+
+(deftest repeated-registration-replaces-priority-in-place
+  (let [prio (atom 0)
+        result (ansatz.tactic.simp.simp-theorems/replay-set
+                ["first" "second" "first"]
+                (fn [entry] {:theorems [(assoc entry :prio (swap! prio inc))]}))]
+    (is (= [["first" 3] ["second" 2]] (mapv (juxt :name :prio) (:entries result))))))

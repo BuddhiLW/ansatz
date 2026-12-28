@@ -50,7 +50,7 @@ public final class TypeChecker {
      * refuses to resume under different rules: a declaration admitted by older rules is not
      * evidence under new ones. Bump it whenever a kernel change can alter a verdict.
      */
-    public static final String ADMISSION_RULES = "lean-v4.36.0/k2b-1";
+    public static final String ADMISSION_RULES = "lean-v4.36.0/k2b-2";
     private long nextId;
     private int isDefEqDepth;
     private final byte definitionSafety;
@@ -830,10 +830,14 @@ public final class TypeChecker {
             case Expr.LIT_NAT:
                 // lean4#14849: a literal larger than LEAN_NAT_MAX_SIZE is refused at inference
                 Reducer.checkNatSize((java.math.BigInteger) e.o0);
+                if (!inferOnly && !env.supportsPrimitive(Name.NAT))
+                    throw new RuntimeException("Type error: Nat literals require the canonical Nat declaration");
                 result = Expr.mkConst(Name.NAT, clojure.lang.PersistentVector.EMPTY, false);
                 break;
 
             case Expr.LIT_STR:
+                if (!inferOnly && !env.supportsPrimitive(Name.STRING))
+                    throw new RuntimeException("Type error: String literals require the canonical String declaration");
                 result = Expr.mkConst(Name.STRING, clojure.lang.PersistentVector.EMPTY, false);
                 break;
 
@@ -1099,6 +1103,10 @@ public final class TypeChecker {
                 q = tryStringLitExpansion(tn, sn);
                 if (q != 0) { by = "string_lit"; r = q > 0; return q; }
                 if (isDefEqUnitLike(tn, sn)) { by = "unit_like"; r = true; return 1; }
+                if (unifHints != null && !inHintPattern
+                        && (tryUnificationHints(tn, sn) || tryUnificationHints(sn, tn))) {
+                    by = "unif_hint"; r = true; return 1;
+                }
                 by = "fail";
                 return -1;
             } finally {
@@ -1144,9 +1152,11 @@ public final class TypeChecker {
 
     /** Lean's is_def_eq_offset; `succ a =?= succ b` continues (TAIL) with `a =?= b` in the pair. */
     private int isDefEqOffset(Expr[] pair) {
-        if (isNatZero(pair[0]) && isNatZero(pair[1])) return 1;
+        if (isNatZero(pair[0]) && isNatZero(pair[1]) && env.supportsPrimitive(Name.NAT)) return 1;
         Expr pt = natSucc(pair[0]), ps = natSucc(pair[1]);
-        if (pt != null && ps != null) { pair[0] = pt; pair[1] = ps; return TAIL; }
+        if (pt != null && ps != null && env.supportsPrimitive(Name.NAT)) {
+            pair[0] = pt; pair[1] = ps; return TAIL;
+        }
         return 0;
     }
 
@@ -1217,7 +1227,7 @@ public final class TypeChecker {
                             && isDefEqArgs(tn, sn)) {
                         return 1;
                     }
-                    cacheFailure(tn, sn);
+                    if (!inHintPattern) cacheFailure(tn, sn);
                 }
                 tn = unfoldWhnfCore(tn);
                 sn = unfoldWhnfCore(sn);
@@ -1372,6 +1382,160 @@ public final class TypeChecker {
         c.nextId = KERNEL_FRESH_BASE + (1L << 61);
         this.implicitArgChecker = c;
         return c;
+    }
+
+    // ============================================================
+    // Meta-level restricted comparison: Lean's unification hints (Meta/UnificationHint.lean)
+    // ============================================================
+
+    /**
+     * A unification hint `lhs =?= rhs` under constraints `cl[i] =?= cr[i]` (Lean
+     * Meta/UnificationHint.lean decodeUnificationHint), with the hint's `nvars` binders as the
+     * loose bound variables of its patterns (the first binder is bvar nvars-1). `name` is the
+     * hint's declaration. Level-polymorphic hints are not compiled for this checker; the
+     * Meta-level unifier handles them.
+     */
+    public static final class UnifHint {
+        final Name name;
+        final int nvars;
+        final Expr lhs, rhs;
+        final Expr[] cl, cr;
+
+        public UnifHint(Name name, int nvars, Expr lhs, Expr rhs, Expr[] cl, Expr[] cr) {
+            this.name = name; this.nvars = nvars; this.lhs = lhs; this.rhs = rhs; this.cl = cl; this.cr = cr;
+        }
+    }
+
+    /**
+     * Lean Meta/UnificationHint.lean: the environment's hints are a discrimination tree keyed by
+     * each hint's left-hand side (`UnificationHints.discrTree`); `getMatch t` returns the
+     * candidates for `t`, in the tree's order (the meta layer implements it over Ansatz's
+     * DiscrTree).
+     */
+    public interface UnifHintIndex {
+        UnifHint[] getMatch(Expr t);
+    }
+
+    /**
+     * Lean v4.36.0 Meta/ExprDefEq.lean isDefEqOnFailure: when a comparison fails, the unification
+     * hints whose pattern's left-hand side matches either side are tried (tryUnificationHints
+     * t s <||> tryUnificationHints s t). A meta-level comparison at a restricted transparency
+     * installs the environment's hints here (setUnifHints); the kernel's own checking has none,
+     * as Lean's kernel has none.
+     */
+    private UnifHintIndex unifHints;
+    /** Lean runs the pattern match of a hint with `unificationHints := false`. */
+    private boolean inHintPattern;
+
+    public void setUnifHints(UnifHintIndex hints) {
+        this.unifHints = hints;
+        if (implicitArgChecker != null) implicitArgChecker.setUnifHints(hints);
+    }
+
+    /** Lean tryUnificationHints t s: some candidate of the tree for t whose patterns unify with t and s. */
+    private boolean tryUnificationHints(Expr t, Expr s) {
+        if (t.tag == Expr.MVAR) return false;
+        for (UnifHint h : unifHints.getMatch(t)) {
+            if (tryUnificationHint(h, t, s)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Lean tryCandidate: the hint's variables are metavariables there, assigned by unifying the
+     * patterns with `t` and `s` (isDefEqPattern, hints off), then the constraints are unified.
+     * Here the variables are bound by a first-order traversal of the patterns against `t` and
+     * `s`; the instantiated patterns are then compared with `t` and `s` by this checker, so the
+     * binding only proposes and the comparison decides.
+     */
+    private boolean tryUnificationHint(UnifHint h, Expr t, Expr s) {
+        Expr[] bind = new Expr[h.nvars];
+        bindPattern(h, h.lhs, t, 0, bind);
+        bindPattern(h, h.rhs, s, 0, bind);
+        // A variable only a constraint determines is bound from the constraint's other side once
+        // that side is bound (Lean assigns it when it unifies the constraint).
+        for (boolean progress = true; progress; ) {
+            progress = false;
+            for (int i = 0; i < h.cl.length; i++) {
+                progress |= bindConstraint(h, h.cl[i], h.cr[i], bind);
+                progress |= bindConstraint(h, h.cr[i], h.cl[i], bind);
+            }
+        }
+        for (Expr b : bind) if (b == null) return false;
+        Expr lhs = Reducer.instantiateRev(h.lhs, h.nvars, bind, 0);
+        Expr rhs = Reducer.instantiateRev(h.rhs, h.nvars, bind, 0);
+        boolean saved = inHintPattern;
+        inHintPattern = true;
+        try {
+            if (!(isDefEq(lhs, t) && isDefEq(rhs, s))) return false;
+        } finally {
+            inHintPattern = saved;
+        }
+        for (int i = 0; i < h.cl.length; i++) {
+            if (!isDefEq(Reducer.instantiateRev(h.cl[i], h.nvars, bind, 0),
+                         Reducer.instantiateRev(h.cr[i], h.nvars, bind, 0))) return false;
+        }
+        return true;
+    }
+
+    /** Bind the variables of `p` against the instantiated `q` when every variable of `q` is bound. */
+    private static boolean bindConstraint(UnifHint h, Expr p, Expr q, Expr[] bind) {
+        if (!allBound(h, q, 0, bind) || allBound(h, p, 0, bind)) return false;
+        int before = 0;
+        for (Expr b : bind) if (b != null) before++;
+        bindPattern(h, p, Reducer.instantiateRev(q, h.nvars, bind, 0), 0, bind);
+        int after = 0;
+        for (Expr b : bind) if (b != null) after++;
+        return after > before;
+    }
+
+    private static boolean allBound(UnifHint h, Expr p, int depth, Expr[] bind) {
+        if (p.bvarRange() <= depth) return true;
+        switch (p.tag) {
+            case Expr.BVAR: {
+                long idx = p.longVal - depth;
+                return idx < 0 || idx >= h.nvars || bind[(int) (h.nvars - 1 - idx)] != null;
+            }
+            case Expr.APP:
+                return allBound(h, (Expr) p.o0, depth, bind) && allBound(h, (Expr) p.o1, depth, bind);
+            case Expr.LAM: case Expr.FORALL:
+                return allBound(h, (Expr) p.o1, depth, bind) && allBound(h, (Expr) p.o2, depth + 1, bind);
+            case Expr.MDATA:
+                return allBound(h, (Expr) p.o1, depth, bind);
+            default:
+                return false;
+        }
+    }
+
+    private static void bindPattern(UnifHint h, Expr p, Expr e, int depth, Expr[] bind) {
+        if (p.bvarRange() <= depth) return;
+        switch (p.tag) {
+            case Expr.BVAR: {
+                long idx = p.longVal - depth;
+                if (idx >= 0 && idx < h.nvars) {
+                    int v = (int) (h.nvars - 1 - idx);
+                    if (bind[v] == null && e.bvarRange() == 0) bind[v] = e;
+                }
+                return;
+            }
+            case Expr.APP:
+                if (e.tag == Expr.APP) {
+                    bindPattern(h, (Expr) p.o0, (Expr) e.o0, depth, bind);
+                    bindPattern(h, (Expr) p.o1, (Expr) e.o1, depth, bind);
+                }
+                return;
+            case Expr.LAM: case Expr.FORALL:
+                if (e.tag == p.tag) {
+                    bindPattern(h, (Expr) p.o1, (Expr) e.o1, depth, bind);
+                    bindPattern(h, (Expr) p.o2, (Expr) e.o2, depth + 1, bind);
+                }
+                return;
+            case Expr.MDATA:
+                bindPattern(h, (Expr) p.o1, e.tag == Expr.MDATA ? (Expr) e.o1 : e, depth, bind);
+                return;
+            default:
+                return;
+        }
     }
 
     // ============================================================
@@ -1660,7 +1824,8 @@ public final class TypeChecker {
     }
 
     private int tryStringLitExpansionCore(Expr t, Expr s) {
-        if (t.tag == Expr.LIT_STR && s.tag == Expr.APP && Reducer.isConst0((Expr) s.o0, Name.STRING_OF_LIST))
+        if (t.tag == Expr.LIT_STR && s.tag == Expr.APP && Reducer.isConst0((Expr) s.o0, Name.STRING_OF_LIST)
+                && PrimitiveBindings.supportsStringExpansion(env))
             return isDefEqCore(whnf(Reducer.stringLitToConstructor(t)), s) ? 1 : -1;
         return 0;
     }

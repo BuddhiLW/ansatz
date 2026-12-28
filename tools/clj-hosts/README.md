@@ -133,27 +133,49 @@ line per contract row. `results/results.edn` is the full data, one map per probe
 
 ## CljCore as a harness host
 
-The CljCore model (modules/clj-core/doc/clj-core-design.md §7) runs the corpus as four model profiles,
-`model-jvm112`, `model-bb`, `model-js` (cljs) and `model-nbb`, each compared with its host:
+The CljCore model (modules/clj-core/doc/clj-core-design.md §7) runs the corpus as five model profiles,
+`model-jvm112`, `model-jvm113` (since S4 stage 2), `model-bb`, `model-js` (cljs) and `model-nbb`,
+each compared with its host:
 
 ```bash
-bb cljcore              # model profiles on the model corpus (clj-hosts.driver/model-corpus)
+bb cljcore              # model profiles on the model corpus (model-corpus.edn)
                         #   -> results/raw/model-*.run1.out (one JVM slot; Ansatz from ../..)
 bb cljcore-compare      # claim-level comparison with the hosts -> results/cljcore.md
 ```
 
 `clj-hosts.cljcore-runner` reads each probe with the 1.12 reader (features `:clj` for
-jvm112/bb, `:cljs` for js/nbb), sends the `:setup` forms and `(fn [] FORM)` through the CljCore
+jvm112/jvm113/bb, `:cljs` for js/nbb), sends the `:setup` forms and `(fn [] FORM)` through the CljCore
 front end (macroexpanded by Clojure 1.12) and runs the model under the default oracle; where the
 host's claim differs and the run consulted the oracle, it searches for an oracle that produces
 the host's claim (§7.2, bounded). It prints the hosts' line format; where the model makes no
-claim, the claim is `{:no-claim true}`, and the search is in `:detail :oracle`.
-`clj-hosts.cljcore-compare` applies §7.2: `agree` when the claims are equal, `no-claim` when the
-model claims nothing or rejects statically against an SCI host (bb, nbb; D11), `unresolved` when
-the oracle search was cut off, `model-bug` otherwise (exit status 1). Host claims come from
+claim, the claim is `{:no-claim true}`, where the form is not a CljCore program (the fragment
+boundary, D24) `{:outside true}`, either with its cause in `:detail` (`:cause`, a key of
+`ansatz.clj-core.causes/registry`, with its `:class`, `:ref` and `:text`; D23), and the search
+is in `:detail :oracle`. `clj-hosts.cljcore-compare` applies §7.2: `agree` when the claims are
+equal, `outside` for a form outside CljCore, `no-claim` when the model claims nothing or rejects
+statically against an SCI host (bb, nbb; D11), `unresolved` when the oracle search was cut off,
+`model-bug` otherwise. Every outside and no-claim verdict has a cause (`clj-hosts.verdict/cause`);
+`results/cljcore.md` counts them per cause and profile (the cause ledger) and per corpus file. The
+command exits 1 on a `model-bug` or on an outside or no-claim verdict without a known cause. Host claims come from
 `results/raw/HOST.run1.out` when present, else from the committed `results/results.edn` (the
 runner reads them too, for the search). The gate since S3: no `model-bug` on any section of the
-model corpus, the review probes (`corpus/16-review.cljc`) included.
+model corpus, the review probes (`corpus/16-review.cljc`) included; since S4 the model corpus
+(`model-corpus.edn`) includes the two contract corpora and `corpus/21-entries-seqs.cljc`, and
+the CljCore module test `clj-core-model-corpus-gate` checks it in CI against the committed host
+claims, with the verdict rule of `clj-hosts.verdict` that `bb cljcore-compare` uses. Since S4
+stage 2 the model corpus is the full M0 corpus except the hosts-only file
+`17-review-resource.cljc` (a caught stack overflow); `22-laziness.cljc` joined with S4b and
+`23-library.cljc` (transients, multimethods, `float?`) with D26. Since D23 the module gate also
+fails on an outside or no-claim verdict without a known cause.
+
+Resource limits (D14). A host result that hit a resource limit (a `StackOverflowError`, an
+`OutOfMemoryError`, a JS `RangeError` for the call stack) is outside the claim: the comparison
+reads it as `{:resource-limit true}` and the verdict is `no-claim` (`clj-hosts.verdict/host-claim`).
+The model has no stack; its runs end `exhausted` (no claim) when the evaluation context nests more
+than `cljcore-runner/max-depth` (1500) control terms, which a non-tail recursion about 1400 deep
+reaches. The module gate also runs each form with 4M moves (`cljcore-runner/*fuel*`) instead of
+the report's 50M, which leaves two probes (a million-step loop, a 5000-deep lazy nesting)
+exhausted there.
 
 ## Findings (run of 2026-11-29)
 
@@ -172,8 +194,10 @@ hosts, twice per host.
 | all | 3551 | 3003 | 493 | 55 | 0 | 0 |
 
 The committed `results/` also include the 80 follow-up probes of `corpus/90-followups.cljc`
-(565 hand probes, 3631 in all; see "Follow-up probes" below). Adding them changed the class of
-no earlier probe.
+(565 hand probes, 3631 in all; see "Follow-up probes" below), the review probes, and CljCore S4's
+112 probes of `corpus/21-entries-seqs.cljc` (map entries, `empty`, Cons cells, lazy seqs, small
+sets on the js hosts, -0, macros that expand to nil; re-run 2026-11-30: 3838 probes in all).
+Adding them changed the class of no earlier probe.
 
 The splits of the non-common probes:
 - library (JVM hosts vs JS hosts): 398;

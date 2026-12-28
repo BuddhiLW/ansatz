@@ -74,6 +74,7 @@
 (defn- true-const? [t] (and (e/const? t) (= "True" (name/->string (e/const-name t)))))
 (defn- false-const? [t] (and (e/const? t) (= (e/const-name t) false-name)))
 (def ^:private eq-refl-name (name/from-string "Eq.refl"))
+(def ^:private rfl-name (name/from-string "rfl"))
 (def ^:private eq-trans-name (name/from-string "Eq.trans"))
 (def ^:private eq-symm-name (name/from-string "Eq.symm"))
 (def ^:private true-intro-name (name/from-string "True.intro"))
@@ -418,17 +419,42 @@
 ;; Simp lemma representation and extraction
 ;; ============================================================
 
+(declare rfl-theorem?)
+
+(defn- rfl-proof-core?
+  "Lean v4.36.0 SimpTheorems.lean isRflProofCore: under matching ∀/λ binders, an `Eq` whose proof
+   is `Eq.refl _ _` or `rfl _ _`, `Eq.symm` of such a proof, or an application of an rfl theorem."
+  [env type proof seen]
+  (cond
+    (e/forall? type) (and (e/lam? proof) (recur env (e/forall-body type) (e/lam-body proof) seen))
+    :else
+    (let [[th targs] (e/get-app-fn-args type)
+          [ph pargs] (e/get-app-fn-args proof)]
+      (boolean
+       (and (e/const? th) (= eq-name (e/const-name th)) (= 3 (count targs))
+            (e/const? ph)
+            (let [pn (e/const-name ph)]
+              (cond
+                (and (= 2 (count pargs)) (or (= eq-refl-name pn) (= rfl-name pn))) true
+                ;; `Eq.symm` of an rfl proof (Lean keeps the type: "we don't need the exact type")
+                (and (= eq-symm-name pn) (= 4 (count pargs))) (rfl-proof-core? env type (peek pargs) seen)
+                :else (rfl-theorem? env pn seen))))))))
+
+(defn- rfl-theorem?
+  "Lean isRflTheoremCore: a theorem whose proof is an rfl proof (rfl-proof-core?). Ansatz derives
+   the flag from the proof body (Lean's `@[defeq]` tag records the same inference); a theorem
+   whose body this env does not hold is not rfl."
+  [env n seen]
+  (and (not (contains? seen n))
+       (let [^ConstantInfo ci (env/lookup env n)]
+         (boolean (and ci (.isThm ci) (.value ci)
+                       (rfl-proof-core? env (.type ci) (.value ci) (conj seen n)))))))
+
 (defn- is-rfl-proof?
-  "Check if a constant's value is an rfl proof (Eq.refl applied to args).
-   Lean 4: isRflTheorem checks if proof is definitionally rfl.
-   Peels lambda wrappers to find the Eq.refl inside."
-  [^ConstantInfo ci]
-  (when-let [v (.value ci)]
-    (let [body (loop [e v]
-                 (if (e/lam? e) (recur (e/lam-body e)) e))
-          head (e/get-app-fn body)]
-      (and (e/const? head)
-           (= (e/const-name head) eq-refl-name)))))
+  "Lean isRflTheorem for the constant `ci` (SimpTheorems.lean:186-225)."
+  [env ^ConstantInfo ci]
+  (boolean (when-let [v (.value ci)]
+             (rfl-proof-core? env (.type ci) v #{(.name ci)}))))
 
 (defn- extract-from-conclusion
   "Extract simp lemma(s) from a conclusion type (after forall stripping).
@@ -597,10 +623,7 @@
   "Lean Expr.betaRev (Expr.lean:1591): apply `f` to `args`, instantiating its lambdas and looking
    through metadata between them while arguments remain."
   [f args]
-  (loop [f f args (seq args)]
-    (cond (and args (e/lam? f)) (recur (e/instantiate1 (e/lam-body f) (first args)) (next args))
-          (and args (e/mdata? f)) (recur (e/mdata-expr f) args)
-          :else (reduce e/app f args))))
+  (#'red/apply-beta f args true))
 
 (defn- simp-global-whnf-core
   "Lean `whnfCore` under simpGlobalConfig (SimpTheorems.lean:282-287: iota := false,
@@ -804,7 +827,7 @@
        (check-type-is-prop! st (.type ci) (name/->string (.name ci)))
        (inverse-rules (tc/mk-tc-state env) (e/const' (.name ci) (mapv lvl/param lps)) (.type ci) priority
                       {:post (:post opts true) :name (.name ci) :level-params lps
-                       :rfl (is-rfl-proof? ci) :global? true}))
+                       :rfl (is-rfl-proof? env ci) :global? true}))
      (preprocess-rules (extract-simp-lemma* env ci priority) opts))))
 
 (defn- extract-simp-lemma*
@@ -812,7 +835,7 @@
   (let [ctype (.type ci)
         cname (.name ci)
         level-params (vec (.levelParams ci))
-        rfl-flag (is-rfl-proof? ci)]
+        rfl-flag (is-rfl-proof? env ci)]
     (loop [ty ctype num-params 0]
       (if (e/forall? ty)
         ;; Check for Not P pattern: forall whose body is False
@@ -1600,7 +1623,7 @@
           "Nat.reduceMod" "Nat.reduceBEq" "Nat.reduceBNe" "Nat.reduceLeDiff" "Nat.reduceLT"
           "Nat.reduceGT" "Nat.reducePow" "Nat.reduceEqDiff"
           "Int.reduceNeg" "Int.reduceAdd" "Int.reduceMul" "Int.reduceSub" "Int.reduceDiv"
-          "Int.reduceMod"}
+          "Int.reduceMod" "Int.reduceToNat" "Char.reduceToNat" "String.reduceToList"}
         (for [carrier ["Int" "Char" "String"] op ["LE" "LT" "GT" "GE" "Eq" "Ne" "BEq" "BNe"]]
           (str carrier ".reduce" op))))
 
@@ -1631,6 +1654,40 @@
 
 (defn- simproc-enabled? [config proc-name]
   (or (main-simproc-enabled? config proc-name) (set-simproc-enabled? config proc-name)))
+
+(defn- get-char-value? [st expr]
+  ;; Meta/LitValues.lean getCharValue?: Char.ofNat of a literal scalar.
+  (let [[head args] (e/get-app-fn-args expr)]
+    (when (and (e/const? head) (= "Char.ofNat" (str (e/const-name head)))
+               (= 1 (count args)))
+      (when-let [n (get-nat-value? st (first args))]
+        ;; Init/Prelude.lean Char.ofNat maps invalid code points to NUL.
+        (if (or (<= 0xd800 n 0xdfff) (> n 0x10ffff)) 0 n)))))
+
+(defn- string-to-list-expr [^String s]
+  ;; Lean ToExpr (List Char) traverses Unicode scalars, including supplementary ones.
+  (let [char-type (e/const' (name/from-string "Char") [])
+        cons-char (e/app (e/const' (name/from-string "List.cons") [lvl/zero]) char-type)
+        of-nat (e/const' (name/from-string "Char.ofNat") [])]
+    (loop [i (.length s)
+           out (e/app (e/const' (name/from-string "List.nil") [lvl/zero]) char-type)]
+      (if (zero? i) out
+          (let [cp (.codePointBefore s i)]
+            (recur (- i (Character/charCount cp)) (e/app* cons-char (e/app of-nat (e/lit-nat cp)) out)))))))
+
+(defn- try-literal-conversion
+  "Lean Meta/Tactic/Simp/BuiltinSimprocs/{Int,Char,String}.lean."
+  [st expr config]
+  (when (and (e/app? expr) (e/const? (e/app-fn expr)))
+    (let [arg (e/app-arg expr)]
+      (case (str (e/const-name (e/app-fn expr)))
+        "Int.toNat" (when (simproc-enabled? config "Int.reduceToNat")
+                      (when-let [n (get-int-value? st arg)] (mk-result (e/lit-nat (max 0 n)))))
+        "Char.toNat" (when (simproc-enabled? config "Char.reduceToNat")
+                       (when-let [n (get-char-value? st arg)] (mk-result (e/lit-nat n))))
+        "String.toList" (when (and (e/lit-str? arg) (simproc-enabled? config "String.reduceToList"))
+                          (mk-result (string-to-list-expr (e/lit-str-val arg))))
+        nil))))
 
 (defn- try-nat-literal-reduce
   "Reduce arithmetic on Nat literals.
@@ -1911,7 +1968,7 @@
   (loop [expr expr]
     (let [[f args] (e/get-app-fn-args expr)]
       (if (and (e/lam? f) (seq args))
-        (recur (reduce e/app (e/instantiate1 (e/lam-body f) (first args)) (rest args)))
+        (recur (#'red/apply-beta f args false))
         expr))))
 
 (defn- reduce-ite
@@ -1998,6 +2055,7 @@
   (or (some-> (or (reduce-bin-pred st expr config)
                   (try-nat-literal-reduce st expr config)
                   (try-int-literal-reduce st expr config)
+                  (try-literal-conversion st expr config)
                   (try-hpow-reduce st expr config)
                   (when (simproc-enabled? config "Nat.reduceEqDiff")
                     (try-nat-eq-diff st expr))
@@ -2269,7 +2327,9 @@
             b (get-nat-value? st (nth args 5))]
         (when (and a b (= (first args) (e/const' nat-name [])))
           (cond
-            (and (= hname hpow-name) (simproc-enabled? config "Nat.reducePow"))
+            (and (= hname hpow-name)
+                 (simproc-enabled? config "Nat.reducePow")
+                 (<= b 256))
             (mk-result (e/lit-nat (.pow (biginteger a) (int b))))
             (and (= hname hdiv-name) (simproc-enabled? config "Nat.reduceDiv"))
             (when (pos? b) (mk-result (e/lit-nat (quot a b))))
@@ -2342,13 +2402,6 @@
                   (mk-result (e/const' false-name []) proof))
 
                 :else nil))))))))
-
-(defn- get-char-value? [st expr]
-  ;; Meta/LitValues.lean getCharValue?: Char.ofNat of a literal scalar.
-  (let [[head args] (e/get-app-fn-args expr)]
-    (when (and (e/const? head) (= "Char.ofNat" (str (e/const-name head)))
-               (= 1 (count args)))
-      (get-nat-value? st (first args)))))
 
 (defn- reduce-bin-pred
   "BuiltinSimprocs/{Nat,Int,Char,String}.lean reduceBinPred.
@@ -3176,12 +3229,13 @@
             :result-deps #{...}}
    Lean 4: getFunInfoAux (FunInfo.lean)."
   [st env fn-expr nargs]
-  (let [cache-key [(when (e/const? fn-expr) (e/const-name fn-expr)) nargs]]
+  ;; A local head's type depends on the proof context, even for identical fvar ids.
+  (let [cache-key (when (e/const? fn-expr) [fn-expr nargs])]
     ;; Invalidate cache if env changed
     (when-not (identical? env @fun-info-cache-env)
       (reset! fun-info-cache {})
       (reset! fun-info-cache-env env))
-    (or (get @fun-info-cache cache-key)
+    (or (when cache-key (get @fun-info-cache cache-key))
         (let [fn-type (safe-infer st fn-expr)]
           (when fn-type
             (let [;; Walk forall telescope up to nargs
@@ -3234,7 +3288,7 @@
                                              :is-instance is-inst})
                                (conj xs (e/fvar xid))
                                (update local-st :lctx assoc xid {:type opened-type})))))]
-              (swap! fun-info-cache assoc cache-key info)
+              (when cache-key (swap! fun-info-cache assoc cache-key info))
               info))))))
 
 (defn- get-congr-simp-kinds
@@ -3304,6 +3358,34 @@
                              (:expr r) h))
           (mk-result result))))))
 
+(defn- decide-rule? [env config rule]
+  ;; Respect simp only and erasure, including the lazy store index.
+  (and (not (contains? (:erased config) [rule false]))
+       (or (contains? (:eager-origins config) [rule true false])
+           (and (:ext-trie config) (contains? (env/get-extension env :simp-lemmas #{}) rule)))))
+
+(defn- simplify-decide
+  "The True/False cases of Lean's Decidable congruence. Use the original
+   instance with decide_eq_true/false, so the proof needs no instance transport."
+  [st env lemma-index expr config]
+  (when (and (e/app? (e/app-fn expr))
+             (e/const? (e/app-fn (e/app-fn expr)))
+             (= (e/const-name (e/app-fn (e/app-fn expr))) decidable-decide-name)
+             (or (decide-rule? env config "decide_true") (decide-rule? env config "decide_false")))
+    (let [p (e/app-arg (e/app-fn expr))
+          inst (e/app-arg expr)
+          r (simp-expr* st env lemma-index p (update config :max-depth dec))
+          q (:expr r)
+          yes? (true-const? q)]
+      (when (and (not= p q) (or yes? (false-const? q))
+                 (decide-rule? env config (if yes? "decide_true" "decide_false")))
+        (let [extract (if yes? of-eq-true-name (name/from-string "of_eq_false"))
+              lemma (name/from-string (if yes? "decide_eq_true" "decide_eq_false"))]
+          (when (and (env/lookup env lemma) (env/lookup env extract))
+            (let [h (or (:proof? r) (e/app* (e/const' eq-refl-name [(lvl/succ lvl/zero)]) (e/sort' lvl/zero) q))]
+              (mk-result (e/const' (if yes? bool-true-name bool-false-name) [])
+                         (e/app* (e/const' lemma []) p inst (e/app* (e/const' extract []) p h))))))))))
+
 (defn- simp-subterms
   "Simplify subterms (congruence step).
    Dispatches by expression type, builds proper congruence proofs."
@@ -3312,7 +3394,8 @@
     (case (e/tag expr)
         ;; Application — Lean 4: simpApp → congr → trySimpCongrTheorem? → congrDefault
       :app (let [;; First try @[congr] theorem (Lean 4: trySimpCongrTheorem?)
-                 congr-result (try-congr-theorem st env lemma-index expr config)]
+                 congr-result (or (try-congr-theorem st env lemma-index expr config)
+                                  (simplify-decide st env lemma-index expr config))]
              (if congr-result
                congr-result
                  ;; Pre-descent simpMatch for Bool.rec: simplify discriminant with
@@ -3837,8 +3920,12 @@
    spelled that way here, and `simp only` therefore started with an empty lemma set)."
   ["eq_self" "iff_self"])
 
-(def ^:private default-simp-lemmas
-  "Default simp lemma names (commonly used in Lean 4 Init)."
+(def ^:private legacy-default-simp-lemmas
+  "LEGACY: a hand-picked default simp set, used only for an attribute corpus without any `simp`
+   row (an env marked :simp-attrs-legacy by ansatz.core/prepare-proof-session). Lean's default
+   simp set is the `simp` extension's state (Meta/Tactic/Simp/SimpTheorems.lean getSimpTheorems):
+   every other env takes it from its corpus (ansatz.attrs :simp-lemmas / :simp-origins, or the
+   store's persistent simp index). Names the env lacks are skipped."
   [;; Init/Data/Nat/Basic.lean packing theorems (Lean 4.33.1).
    "Nat.add_eq" "Nat.sub_eq" "Nat.mul_eq"
    ;; Nat arithmetic
@@ -3868,120 +3955,6 @@
    "implies_true" "true_implies"
    ;; Function
    "Function.comp_id" "Function.id_comp"])
-
-(defn ensure-ble-eq
-  "Derive Nat.ble_eq if not already in env.
-   Lean 4: @[simp] theorem ble_eq : (Nat.ble x y = true) = (x ≤ y)
-   Proof: propext (Iff.intro Nat.le_of_ble_eq_true Nat.ble_eq_true_of_le)
-
-   The bundled Init tier now SHIPS `Nat.ble_eq` (it is a root in scripts/init-store-roots.txt
-   and pinned by ansatz.tactic.tactic-constants-test), so this is a no-op there. It stays for
-   stores that predate that — a tier built without it would otherwise lose the Bool→Prop
-   bridge for `≤` entirely, which is why it was written in the first place."
-  [env]
-  (let [ble-eq-name (name/from-string "Nat.ble_eq")]
-    (when-not (env/lookup env ble-eq-name)
-      (when (and (env/lookup env (name/from-string "Nat.le_of_ble_eq_true"))
-                 (env/lookup env (name/from-string "Nat.ble_eq_true_of_le"))
-                 (env/lookup env (name/from-string "propext"))
-                 (env/lookup env (name/from-string "Iff.intro")))
-        ;; Build: ∀ (x y : Nat), (Nat.ble x y = true) = (x ≤ y)
-        ;; Proof: fun x y => propext (Iff.intro (Nat.le_of_ble_eq_true) (Nat.ble_eq_true_of_le))
-        (let [nat (e/const' (name/from-string "Nat") [])
-              lz lvl/zero l1 (lvl/succ lz)
-              bool-type (e/const' (name/from-string "Bool") [])
-              bool-true (e/const' (name/from-string "Bool.true") [])
-              inst-le-nat (e/const' (name/from-string "instLENat") [])
-                ;; LE.le Nat instLENat x y = x ≤ y
-              mk-le (fn [a b] (e/app* (e/const' (name/from-string "LE.le") [lz])
-                                      nat inst-le-nat a b))
-                ;; Type: ∀ (x y : Nat), (Nat.ble x y = true) = (x ≤ y)
-              ble-xy (e/app* (e/const' (name/from-string "Nat.ble") [])
-                             (e/bvar 1) (e/bvar 0))
-              ble-eq-true (e/app* (e/const' (name/from-string "Eq") [l1])
-                                  bool-type ble-xy bool-true)
-              le-xy (mk-le (e/bvar 1) (e/bvar 0))
-              eq-body (e/app* (e/const' (name/from-string "Eq") [l1])
-                              (e/sort' lz) ble-eq-true le-xy)
-              full-type (e/forall' "y" nat
-                                   (e/forall' "x" nat eq-body :default) :default)
-                ;; Proof with fvars then abstract
-              fv-x (e/fvar 9900000) fv-y (e/fvar 9900001)
-              ble-fv (e/app* (e/const' (name/from-string "Nat.ble") []) fv-x fv-y)
-              ble-eq-fv (e/app* (e/const' (name/from-string "Eq") [l1])
-                                bool-type ble-fv bool-true)
-              le-fv (mk-le fv-x fv-y)
-                ;; Nat.le_of_ble_eq_true {n m} h → partial: takes h
-              fwd (e/app* (e/const' (name/from-string "Nat.le_of_ble_eq_true") [])
-                          fv-x fv-y)
-              bwd (e/app* (e/const' (name/from-string "Nat.ble_eq_true_of_le") [])
-                          fv-x fv-y)
-              iff-proof (e/app* (e/const' (name/from-string "Iff.intro") [])
-                                ble-eq-fv le-fv fwd bwd)
-              proof-body (e/app* (e/const' (name/from-string "propext") [])
-                                 ble-eq-fv le-fv iff-proof)
-                ;; Abstract fvars and wrap in lambdas
-              proof-abs (e/abstract-many proof-body [9900000 9900001])
-              full-proof (e/lam "y" nat
-                                (e/lam "x" nat proof-abs :default) :default)]
-            ;; Verify and register
-          (let [tc (ansatz.kernel.TypeChecker. env)]
-            (.setFuel tc 20000000)
-            (.inferType tc full-proof))
-          (env/check-constant env (env/mk-thm ble-eq-name [] full-type full-proof)))))))
-
-(defn ensure-nat-packing
-  "Init/Data/Nat/Basic.lean add_eq/sub_eq/mul_eq/le_eq (Lean 55f80e10a3).
-   Older Init exports omit these packing theorems. Derive their exact rfl
-   statements so default simp and explicit `simp only` retain Lean's normal forms."
-  [env lemma-names & [optional?]]
-  (reduce
-   (fn [env nm]
-     (let [cn (name/from-string nm)]
-       (if (or (env/lookup env cn) (not (some #(= nm (str %)) lemma-names)))
-         env
-         (let [nat (e/const' (name/from-string "Nat") [])
-               x (e/bvar 1) y (e/bvar 0)
-               [op cls method inst] (case nm
-                                      "Nat.add_eq" ["Nat.add" "instHAdd" "HAdd.hAdd" "instAddNat"]
-                                      "Nat.sub_eq" ["Nat.sub" "instHSub" "HSub.hSub" "instSubNat"]
-                                      "Nat.mul_eq" ["Nat.mul" "instHMul" "HMul.hMul" "instMulNat"]
-                                      "Nat.le_eq" ["Nat.le"])
-               arithmetic? (some? cls)
-               dependencies (concat ["Nat" "Eq" "Eq.refl" op]
-                                    (if arithmetic? [cls method inst] ["LE.le" "instLENat"]))
-               missing (remove #(env/lookup env (name/from-string %)) dependencies)]
-             ;; Lean's simp set contains only available declarations. Optional packing
-             ;; for trimmed exports must not make unrelated goals require arithmetic.
-           (if (seq missing)
-             (if optional? env
-                 (tactic-error! "Packing lemma dependencies are unavailable"
-                                {:lemma nm :missing (vec missing)}))
-             (let [lhs (e/app* (e/const' (name/from-string op) []) x y)
-                   rhs (if arithmetic?
-                         (e/app* (e/const' (name/from-string method) [lvl/zero lvl/zero lvl/zero])
-                                 nat nat nat
-                                 (e/app* (e/const' (name/from-string cls) [lvl/zero])
-                                         nat (e/const' (name/from-string inst) [])) x y)
-                         (e/app* (e/const' (name/from-string "LE.le") [lvl/zero])
-                                 nat (e/const' (name/from-string "instLENat") []) x y))
-                   carrier (if arithmetic? nat (e/sort' lvl/zero))
-                   u (lvl/succ lvl/zero)
-                   type (e/app* (e/const' eq-name [u]) carrier lhs rhs)
-                   value (e/app* (e/const' eq-refl-name [u]) carrier lhs)
-                   bind (fn [ctor body] (ctor "x" nat (ctor "y" nat body :implicit) :implicit))]
-               (env/check-constant env (env/mk-thm cn [] (bind e/forall' type) (bind e/lam value)))))))))
-   env ["Nat.add_eq" "Nat.sub_eq" "Nat.mul_eq" "Nat.le_eq"]))
-
-(defn ensure-derivable
-  "`env` with the declaration named `n` when it is one Ansatz derives on demand for older Init
-   exports (Nat.ble_eq, the Nat packing theorems), else `env`: the resolution simp arguments and
-   simp set registrations share."
-  [env n]
-  (let [n (str n)]
-    (cond (env/lookup env (name/from-string n)) env
-          (= "Nat.ble_eq" n) (or (ensure-ble-eq env) env)
-          :else (or (ensure-nat-packing env [n]) env))))
 
 (defn- try-close-eq-rfl
   "If expr is Eq T a b where a and b are def-eq, return rfl proof. Else nil."
@@ -4202,7 +4175,7 @@
                ;; the set's simprocs join as their own Simprocs, each in the phase its registration
                ;; names (`attribute [s ↓] p`), with their own erased set (SimprocsArray.push,
                ;; Elab/Tactic/Simp.lean:462-466) — the main set's erasures stay; its theorem
-               ;; names are prepared like explicit ones (ensure-nat-packing)
+               ;; names are resolved like explicit ones
                (-> acc
                    (update :simp-sets conj set-name)
                    (update :decl-names into (map :name) entries)
@@ -4298,14 +4271,16 @@
         (dissoc :state :unfold :revealed :seeded))))
 
 (defn- default-core-lemmas
-  "The hand-curated core, minus any name the inherited attributes register only in another
-   phase or direction (or erased): an imported `@[simp ←] n` or `@[simp ↓] n` must not come
-   back as a forward post rule through this fallback list."
+  "LEGACY (:simp-attrs-legacy, a corpus without simp rows): legacy-default-simp-lemmas, minus any
+   name registered only in another phase or direction (or erased), so a `@[simp ←] n` or
+   `@[simp ↓] n` does not come back as a forward post rule. Otherwise none: Lean's default simp
+   set is the inherited corpus alone."
   [env]
-  (let [forward (env/get-extension env :simp-lemmas #{})
-        other (into (set (keys (env/get-extension env :simp-origins {})))
-                    (keys (env/get-extension env :simp-masked {})))]
-    (remove #(and (not (contains? forward %)) (contains? other %)) default-simp-lemmas)))
+  (when (env/get-extension env :simp-attrs-legacy false)
+    (let [forward (env/get-extension env :simp-lemmas #{})
+          other (into (set (keys (env/get-extension env :simp-origins {})))
+                      (keys (env/get-extension env :simp-masked {})))]
+      (remove #(and (not (contains? forward %)) (contains? other %)) legacy-default-simp-lemmas))))
 
 (defn- term-arg-lemmas
   "Rules from proof-term simp arguments (Lean mkSimpTheoremFromExpr). A hypothesis that `*`
@@ -4334,7 +4309,7 @@
 (defn- default-simp-arg-context
   "The simp set elab-simp-args extends (Lean mkSimpContext, Elab/Tactic/Simp.lean:567-572):
    `simp only` starts from `simpOnlyBuiltins` alone, otherwise from the default @[simp] set —
-   the hand-curated core plus the inherited :simp-lemmas, the declarations it unfolds
+   the inherited :simp-lemmas (the legacy set for a corpus without simp rows), the declarations it unfolds
    (:simp-unfold, :simp-unfold-thms) and its erased origins."
   [env opts]
   (cond->
@@ -4396,23 +4371,16 @@
    from the contextual / term lemmas (Lean erases the simplified hypothesis itself in `simp at h`)."
   [ps goal lemma-names opts]
   (let [ps (realize-arg-equations ps lemma-names)
-        {:keys [decls decl-names terms erased erased-unfold simproc-erased simproc-sets simp-sets simproc-phases] arg-unfold :to-unfold}
+        {:keys [decls terms erased erased-unfold simproc-erased simproc-sets simp-sets simproc-phases] arg-unfold :to-unfold}
         (elab-simp-args (:env ps) lemma-names (default-simp-arg-context (:env ps) opts))
-        env (ensure-nat-packing
-             (if (:only? opts)
-               (or (ensure-ble-eq (:env ps)) (:env ps))
-               (ensure-nat-packing (or (ensure-ble-eq (:env ps)) (:env ps)) default-simp-lemmas true))
-             decl-names)
-         ;; Update proof state with enriched env (e.g., derived Nat.ble_eq)
-        ps (if (not (identical? env (:env ps))) (assoc ps :env env) ps)
+        env (:env ps)
          ;; attach-lctx (NOT plain assoc): bumps :next-id above the goal's max fvar id so
          ;; fresh binder fvars during inference don't collide with context fvars (which
          ;; corrupts abstraction — e.g. a fold step λacc x:K losing its K). See tc/attach-lctx.
         st (tc/attach-lctx (tc/mk-tc-state env) (:lctx goal))
-         ;; Lean 4: user lemma names are ADDED to the default @[simp] set. The default set is the
-         ;; hand-curated core PLUS any @[simp] lemmas inherited from Lean into the env's :simp-lemmas
-         ;; extension (ansatz.attrs) — empty unless attributes were imported, so this is a no-op for
-         ;; ansatz-alone and lets `(simp)` use Lean's real @[simp] corpus once inherited.
+         ;; Lean 4: user lemma names are ADDED to the default @[simp] set: the @[simp] lemmas
+         ;; inherited from Lean into the env's :simp-lemmas / :simp-origins extensions
+         ;; (ansatz.attrs), or the hand-picked legacy set for a corpus without simp rows.
          ;; Lean's `simp [h]` accepts any proof TERM, not just a lemma name. Split the user list:
          ;; Expr entries are proof terms (e.g. a projected typeclass axiom `WSemiring.mul_zero S inst`,
          ;; or a hypothesis fvar); everything else is a name to resolve against the env.
@@ -4723,14 +4691,9 @@
         _ (when-not goal (tactic-error! "No goals" {}))
         ;; Lean elabSimpArgs (Elab/Tactic/Simp.lean:415-470); the goal step below re-elaborates
         ;; the same arguments through simp-setup.
-        {:keys [decls decl-names terms erased erased-unfold simproc-erased simproc-sets simp-sets simproc-phases] arg-unfold :to-unfold}
+        {:keys [decls terms erased erased-unfold simproc-erased simproc-sets simp-sets simproc-phases] arg-unfold :to-unfold}
         (elab-simp-args (:env ps) lemma-names (default-simp-arg-context (:env ps) opts))
-        env (ensure-nat-packing
-             (if (:only? opts)
-               (or (ensure-ble-eq (:env ps)) (:env ps))
-               (ensure-nat-packing (or (ensure-ble-eq (:env ps)) (:env ps)) default-simp-lemmas true))
-             decl-names)
-        ps (if (not (identical? env (:env ps))) (assoc ps :env env) ps)
+        env (:env ps)
          ;; the inherited @[simp] extension: lazy via the persistent index when present (see simp)
         ext-trie (when-not (:only? opts) (si/ensure-simp-trie! env))
         all-names (->> (if (:only? opts)

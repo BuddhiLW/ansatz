@@ -82,15 +82,14 @@
 
 (defn corpus-files [] (mapv str (sort (fs/glob "corpus" "*.cljc"))))
 
-(def model-profiles ["jvm112" "bb" "js" "nbb"])
+(def model-profiles ["jvm112" "jvm113" "bb" "js" "nbb"])
 
 (def model-corpus
-  "The corpus files the model profiles run by default: the evaluation and evaluator probes (S2),
-   since S3 the review probes (every step's gate), equality and identity, state, and the
-   follow-ups (hash order). 17-review-resource is hosts only (a caught stack overflow: outside the
-   claim)."
-  ["corpus/10-evaluation.cljc" "corpus/15-evaluator.cljc" "corpus/16-review.cljc"
-   "corpus/20-data-equality.cljc" "corpus/50-dispatch-state-errors.cljc" "corpus/90-followups.cljc"])
+  "The corpus files the model profiles run by default: since S4 stage 2 the full M0 corpus but
+   the hosts-only file 17-review-resource (a caught stack overflow: outside the claim, D14); since
+   S4b also 22-laziness, since D26 23-library. Also read by the module test (modules/clj-core,
+   clj-core-model-corpus-gate) from model-corpus.edn."
+  (edn/read-string (slurp "model-corpus.edn")))
 
 (defn run-model!
   "Run the CljCore model profiles (clj-hosts.cljcore-runner) in one JVM slot and split their

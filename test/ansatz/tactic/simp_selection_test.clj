@@ -160,6 +160,26 @@
                                 (e/app* (e/const' (name/from-string "Prod.mk") [lvl/zero lvl/zero])
                                         (c "Nat") (c "Nat") value (e/lit-nat 21))) [])))))
 
+(deftest decide-simplifies-a-proposition-with-its-original-instance
+  (let [prop (e/sort' lvl/zero)
+        p (e/fvar 102)
+        inst (e/fvar 103)
+        term (e/app* (c "Decidable.decide") p inst)
+        opts {:result-type (c "Bool")
+              :extra-lctx {102 {:tag :local :id 102 :name (name/binder "p") :type prop}
+                           103 {:tag :local :id 103 :name (name/binder "d") :type (e/app (c "Decidable") p)}
+                           104 {:tag :local :id 104 :name (name/binder "h") :type p}}}]
+    (is (= [term] (normal-form term [] opts)))
+    (is (= [term] (normal-form term [(e/fvar 104)] opts)))
+    (is (= [(c "Bool.true")] (normal-form term [(e/fvar 104) "decide_true"] opts))))
+  (binding [a/*verbose* false]
+    (a/prove-theorem 'decideNegativeLocal '[p :- Prop d :- (Decidable p) h :- (= Prop p False) P :- (=> Bool Prop) hP :- (P false)]
+                     (list 'P (list (symbol "@Decidable.decide") 'p 'd)) '[(simp [h]) (exact hP)])
+    (is (a/has-constant? "decideNegativeLocal")))
+  (let [p (e/app* (e/const' (name/from-string "Eq") [(lvl/succ lvl/zero)]) (c "Nat") (e/lit-nat 1) (e/lit-nat 2))
+        d (e/app* (c "Nat.decEq") (e/lit-nat 1) (e/lit-nat 2))]
+    (is (= [(c "Bool.false")] (normal-form (e/app* (c "Decidable.decide") p d) [] {:only? false :result-type (c "Bool")})))))
+
 (deftest default-nat-predicate-simprocs-do-not-require-decide
   (let [le (fn [a b] (e/app* (e/const' (name/from-string "LE.le") [lvl/zero])
                              (c "Nat") (c "instLENat") (e/lit-nat a) (e/lit-nat b)))
@@ -307,3 +327,50 @@
         (is (= [expr] (normal-form expr [] opts)))
         (is (= [(c expected)] (normal-form expr [(str carrier ".reduce" op)] opts)))
         (is (= [(c expected)] (normal-form expr [] (assoc opts :only? false :decide? false))))))))
+
+(deftest the-default-set-is-leans-simp-extension
+  ;; test/lean/simp_selection.lean: Lean's default set is getSimpTheorems — `not_true`/`not_false`
+  ;; are not in it, `not_true_eq_false`, the Nat packing lemmas and `Nat.ble_eq` are
+  (let [env (a/env)
+        nat (c "Nat")
+        prop (e/sort' lvl/zero)
+        x (e/fvar 102) y (e/fvar 103)
+        xy {:extra-lctx {102 {:tag :local :id 102 :name (name/binder "x") :type nat}
+                         103 {:tag :local :id 103 :name (name/binder "y") :type nat}}}
+        op (fn [method cls inst a b]
+             (e/app* (e/const' (name/from-string method) [lvl/zero lvl/zero lvl/zero]) nat nat nat
+                     (e/app* (e/const' (name/from-string cls) [lvl/zero]) nat (c inst)) a b))]
+    (is (nil? (#'simp/default-core-lemmas env)) "no hand-picked additions")
+    (doseq [n ["not_true" "not_false"]]
+      (is (not (attrs/simp-registered? env n false)) n))
+    (doseq [n ["not_true_eq_false" "not_false_eq_true" "Nat.add_eq" "Nat.sub_eq" "Nat.mul_eq"
+               "Nat.le_eq" "Nat.ble_eq"]]
+      (is (attrs/simp-registered? env n false) n))
+    (is (= [(c "False")] (normal-form (e/app (c "Not") (c "True")) [] {:only? false :result-type prop})))
+    (is (= [(c "True")] (normal-form (e/app (c "Not") (c "False")) [] {:only? false :result-type prop})))
+    (is (= [(op "HAdd.hAdd" "instHAdd" "instAddNat" x (op "HMul.hMul" "instHMul" "instMulNat" y x))]
+           (normal-form (e/app* (c "Nat.add") x (e/app* (c "Nat.mul") y x)) [] (assoc xy :only? false))))
+    (is (= [(e/app* (e/const' (name/from-string "LE.le") [lvl/zero]) nat (c "instLENat") x y)]
+           (normal-form (e/app* (e/const' (name/from-string "Eq") [(lvl/succ lvl/zero)]) (c "Bool")
+                                (e/app* (c "Nat.ble") x y) (c "Bool.true"))
+                        [] (assoc xy :only? false :result-type prop))))))
+
+(deftest literal-conversion-simprocs
+  (doseq [[op proc input expected]
+          [["Int.toNat" "Int.reduceToNat" (e/app (c "Int.ofNat") (e/lit-nat 23)) 23]
+           ["Int.toNat" "Int.reduceToNat" (e/app (c "Int.negSucc") (e/lit-nat 5)) 0]
+           ["Int.toNat" "Int.reduceToNat" (e/app* (e/const' (name/from-string "OfNat.ofNat") [lvl/zero])
+                                                  (c "Int") (e/lit-nat 1) (e/app (c "instOfNat") (e/lit-nat 1))) 1]
+           ["Char.toNat" "Char.reduceToNat" (e/app (c "Char.ofNat") (e/lit-nat 0x1f642)) 0x1f642]
+           ["Char.toNat" "Char.reduceToNat" (e/app (c "Char.ofNat") (e/lit-nat 0xd800)) 0]]]
+    (let [term (e/app (c op) input)]
+      (is (= [term] (normal-form term [])))
+      (is (= [(e/lit-nat expected)] (normal-form term [proc])))))
+  (let [list-char (e/app (e/const' (name/from-string "List") [lvl/zero]) (c "Char"))
+        nil-char (e/app (e/const' (name/from-string "List.nil") [lvl/zero]) (c "Char"))
+        cons-char (fn [n xs] (e/app* (e/const' (name/from-string "List.cons") [lvl/zero])
+                                     (c "Char") (e/app (c "Char.ofNat") (e/lit-nat n)) xs))]
+    (doseq [[s expected] [["" nil-char] ["a🙂" (cons-char 97 (cons-char 0x1f642 nil-char))]]]
+      (let [term (e/app (c "String.toList") (e/lit-str s))]
+        (is (= [term] (normal-form term [] {:result-type list-char})))
+        (is (= [expected] (normal-form term ["String.reduceToList"] {:result-type list-char})))))))

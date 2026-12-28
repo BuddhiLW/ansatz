@@ -4,7 +4,8 @@
      Public License 1.0 (see ../LICENSE and ../NOTICE). Paths in this document are relative to the
      repository root; CljCore's own files live under modules/clj-core/. -->
 
-**Status: design proposal for review, revision 3. Step S1a (the representation spike) is done: variant M, the mutual block (§3.1, §8). S1b (types, syntax, embeddings), S2 (the evaluator, loader and front end for the pure special forms) and S3 (state and the oracle) are built, completing M1a; "S2 as built" and "S3 as built" in §8 list where they refine this note.**
+**Status: design proposal for review, revision 3. Step S1a (the representation spike) is done: variant M, the mutual block (§3.1, §8). S1b (types, syntax, embeddings), S2 (the evaluator, loader and front end for the pure special forms) and S3 (state and the oracle) are built, completing M1a; "S2 as built" and "S3 as built" in §8 list where they refine this note. S4 (the library and the five host profiles on the full M0 corpus) is built in two stages, "S4, stage 1 as built" and "S4, stage 2 as built" in §8. S4b (real laziness, §10) is built: §10.13. No-claim causes, the fragment boundary and the
+library additions of D23–D26 are built: §11.**
 
 This note fixes the M1 design of CljCore: an executable, host-parameterized semantics of a core of
 Clojure, defined in Ansatz. It also says how Klara's λK is rebuilt on top of it. It builds on the
@@ -115,6 +116,7 @@ The deltas collapse into **25 rows** (§2.6):
    bits; operations that are not yet specified are no claim (§3.2).
 4. **An oracle-based relational semantics** for unspecified choices (§3.5).
 5. **Laziness is eager in v1** (`quiet`). Infinite seqs are out of scope in v1 (§1.4, §1.6).
+   Revised: real laziness moves into M1b as step S4b, specified in §10 (D16).
 6. **Three universes with a proved embedding chain** `Value → CljM.V → Tm` (§3.4).
 7. **Output** (`emit`) is not in M1; it comes in M2 (§1.5).
 8. **Protocols, multimethods and records** stay excluded until M4 (§1.6).
@@ -129,7 +131,7 @@ probes) (§9.2). The Klara questions block only the bridge (M2), not M1a or M1b.
 | Milestone | Steps | Result |
 |---|---|---|
 | **M1a** (about 4 weeks) | S1a, S1b, S2, S3 | an executable reference semantics for the special forms and state, conforming on the corresponding M0 probes |
-| **M1b** | S4, S5 | the library and the host profiles on the full M0 corpus, plus the metatheory, including the clocked big-step equivalence |
+| **M1b** | S4, S4b, S5 | the library and the host profiles on the full M0 corpus, plus the metatheory, including the clocked big-step equivalence |
 | **M2** | S6, S7, with the denotation and translator adequacy, the renderer and the public document | the Klara bridge (Theorems A and B), and the presentation layer |
 
 **First two build steps** (§8):
@@ -216,7 +218,7 @@ Not in scope:
 |---|---|
 | `nil`, booleans | |
 | longs | JVM tower: 64-bit, `+ - * inc dec` throw on overflow. JS tower: exact only below 2^53 |
-| BigInts | an atom distinct from longs for printing and class. `(= 1 1N)` is true (JVM category rule). Arithmetic on them is no claim in v1. A BigInt literal in long range is no claim (CljM folds it into a long), so `big` holds values outside the long range |
+| BigInts | an atom distinct from longs for printing and class. `(= 1 1N)` is true (JVM category rule). Arithmetic on them is no claim in v1. A BigInt literal in long range is no claim (CljM folds it into a long), so `big` holds values outside the long range. Since D24 every BigInt constant is outside CljCore (§11.2); `big` remains for the embedding |
 | doubles | IEEE binary64 **as bit patterns** (§3.2). `=`, `<`, `zero?`, `NaN?` and exact conversions are specified on the bits. Rounding arithmetic (`+ - * /`) and printing are no claim until an IEEE model lands, which needs no change to `Tm`. Mixed long/double operations and division by zero stay no claim: the JVM result depends on the compiler path (M0 `:div0/*`) |
 | chars | JVM. On cljs `Host.charIsStr` holds (`\a` is `"a"`) |
 | strings | UTF-16 code units. `count` and `subs` agree on all five hosts (M0 `:str/count-non-bmp`) |
@@ -230,10 +232,10 @@ Not in scope:
 Excluded from v1:
 
 - ratios and BigDecimals (no claim; JVM only);
-- sorted collections (M2);
-- records and types;
+- sorted collections (M2; still out after D26, §11.3);
+- records and types (outside CljCore, D24);
 - regexes;
-- transients;
+- transients (in since D26, copy on write: §11.3);
 - unrealized lazy seqs (§1.4);
 - metadata beyond var `:dynamic` (constant metadata is inert; computed metadata is outside the fragment, §1.1);
 - Java and JS objects, and arrays.
@@ -244,7 +246,8 @@ Excluded from v1:
 hosts:
 
 - numbers, `=`, `compare`, type tests;
-- `count nth get assoc dissoc conj contains? seq first rest next cons`;
+- `count nth get assoc dissoc conj contains? seq first rest next cons empty`;
+- map entries: `key val find map-entry?` (S4);
 - the collection constructors;
 - `str`, `subs`, `name`, `namespace`, `keyword`, `symbol`;
 - `hash` (later);
@@ -279,15 +282,16 @@ variadic arithmetic and comparison, `map`, `filter`, `reduce`, `into`, `update`,
   - So does a read that a later realization could see differently: a cell's value, a thread
     binding, the root of a var outside clojure.core (a lazy seq realized after an
     `alter-var-root` sees the new root on every host).
-  - A pure, terminating realization gives exactly the lazy result.
+  - A pure, terminating realization gives exactly the lazy result, a `lazy` sequence (§3.2): its
+    items are known, the cells that realizing it builds are the host's (S4).
 - Anything whose meaning depends on *when* realization happens gets no claim:
   - which `try` catches the error (M0 `:lazyex/*`);
   - chunked effect counts (M0 `:chunk/*`).
 - Infinite seqs never finish realizing. So `(range)`, `(iterate f x)`, `(repeat x)` and `(cycle c)`
   are **out of scope in v1**, including everyday uses such as `(take 5 (range))`. Their runs end
   exhausted, which is no claim.
-- Real laziness is M4/M5: a `lazy` value that is a closure-backed thunk with memoization state in
-  the heap, and chunk size from `Host` (§1.6).
+- Real laziness was planned for M4/M5 and is now step S4b of M1b (D16), specified in §10: a lazy
+  seq is a heap object with a memo state, forced at the demand site, chunked from `Host.chunk`.
 
 ### 1.5 State (single-threaded)
 
@@ -335,8 +339,8 @@ only when a use needs it. The register grows with each new probe.
 |---|---|---|
 | Interop beyond the primitive table | The hosts' object models are out of reach: no maintained JVM model covers `invokedynamic` (see the JVM survey). They are also the source of most host-dependent (H) rows | L6, as oracle calls with facts (klara-b2 `host.spec` shape) |
 | Concurrency: refs, agents, futures, promises | Needs scheduling oracles (§3.5). cljs has none of them (M0 `:state/ref`, `:state/future`) | M5. Klara's jobs remain Klara's (§4) |
-| Protocols, multimethods, records, `deftype`/`reify` | **Excluded until M4 (decided, D9).** See the note below the table | M4 |
-| **Laziness and infinite seqs** | v1 realizes lazy results eagerly under `quiet`, so `(range)`, `(iterate f x)`, `(repeat x)`, `(cycle c)` and every program that consumes a prefix of an infinite seq are outside v1. Programs that depend on realization timing get no claim | M4/M5: `lazy` values as closure-backed thunks with memoization in the heap, plus `Host.chunk` |
+| Protocols, records, `deftype`/`reify` | **Excluded until M4 (decided, D9); outside CljCore (D24).** Multimethods are in since D26 (§11.3). See the note below the table | M4 |
+| **Laziness and infinite seqs** | v1 realizes lazy results eagerly under `quiet`, so `(range)`, `(iterate f x)`, `(repeat x)`, `(cycle c)` and every program that consumes a prefix of an infinite seq are outside v1. Programs that depend on realization timing get no claim S4b (M1b, D16): heap objects with a memo state, plus `Host.chunk` (§10) |
 | `eval`, in-model macros, `ns`, loading | | M3 |
 | Ratios, BigDecimals, sorted collections, metadata, regexes, transients | library breadth, not evaluator structure | M2–M4 |
 
@@ -635,7 +639,8 @@ minimum of 3 runs, all 23 constructors of §3.3):
 
 ;; Iteration order: insertion (lists, vectors, seqs, array maps) or hashed (the oracle's, §3.5)
 (a/inductive CljCore.Ord [] (ins) (hashed))
-(a/inductive CljCore.Kind [] (list) (vec) (seq [o Ord]) (set))      ; maps are `hmap`, below
+(a/inductive CljCore.Kind [] (list) (vec) (seq [o Ord]) (set)       ; maps are `hmap`, below
+  (lazy) (cons [t Kind]) (realized))                                ; S4: the kinds of sequences
 
 (a/inductive CljCore.ErrKind []
   (info) (arith) (type) (arity) (index) (illegalArg) (illegalState) (assertion) (unsupported)
@@ -644,6 +649,22 @@ minimum of 3 runs, all 23 constructors of §3.3):
 ;; catch selectors: Throwable/:default, Exception (not Error kinds), ExceptionInfo, one built-in kind
 (a/inductive CljCore.Sel [] (all) (exception) (exInfo) (kind [k ErrKind]))
 ```
+
+**Sequences (S4).** A sequence that is not a list has one of four kinds, told apart by what
+`rest`, `seq` and `list?` give on it. The items are flat in all of them; the kind says what the
+host object is.
+
+| Kind | Host object | `rest` | `seq`, `next` (`seq` of `rest`) | `list?` |
+|---|---|---|---|---|
+| `seq o` | a collection's seq (`ChunkedSeq`, `IndexedSeq`, a map's seq), a rest argument | `seq` (`()` after the last, CljM decides) | itself | false |
+| `lazy` | `LazySeq` of a library function (`map`, `filter`) | `lazy` | the realized cells: `seq` on the JVM, `realized` on the js hosts | false |
+| `cons t` | a `Cons` cell (`cons`, `conj` onto a seq) on a tail of kind `t` | the tail: kind `t` | itself | JVM false, js true (`IList`) |
+| `realized` | the cells a lazy seq's body built on the js hosts: `Cons` (an `IList`) for an unchunked source, `ChunkedCons` for a chunked one | `realized` | itself | no claim |
+
+Without `cons t` a `Cons` cell built on a list was a seq whose rest was a seq too; every host gives
+the list (`(rest (cons 1 '(2)))`). `realized` is no claim wherever it is observed (`list?`, and as
+a result value), since which cells cljs builds depends on chunking, which v1 does not model
+(§1.6).
 
 **Doubles are bit patterns.**
 
@@ -672,7 +693,7 @@ The mutual-records variant (M), as S1b implements it (`resources/ansatz/clj_core
   (lit    [a Atom])                          ; scalar datum
   (coll   [k Kind] [items (List Tm)])        ; list, vector, seq, set
   (hmap   [o Ord] [es (List Entry)])         ; map: insertion-ordered (array map) or hashed
-  (ent    [e Entry])                         ; a map entry as a value (a 2-vector)
+  (ent    [e Entry])                         ; a map entry as a value (CljM's vment, D15)
   (fnv    [id Nat] [self Bool] [ars (List Arity)])  ; fn*; id = identity stamp (0 = unstamped)
   (grp    [id Nat] [fs (List (List Arity))] [i Nat]) ; member i of a letfn* group (a value)
   (vref   [g (List Nat)])                    ; #'g
@@ -784,18 +805,20 @@ Four normalizations connect them:
      | chains | lists |
      | `vstr`/`vkw`/`vsym` | encoded to UTF-16 with the namespace split off |
 
-   - **Map entries.** A map entry is its own value in `Tm`, `ent e`, and iterating a map at the
-     term level yields entries: `seq`, `first`, `rest`, `next` and `cons` onto any map (array or
-     hashed) never go through CljM, so `(first {:a 1})` is `ent`. CljM has no map-entry value
-     yet, so `πM (ent e)` is the two-element vector, and `ιM` never yields `ent`. That is sound
-     because no CljM operation CljCore reaches can tell an entry from a two-element vector: the
-     primitive table calls CljM only for arithmetic and comparison, `=`, `conj`, `get`, `assoc`,
-     `nth`, `seq`, `first`, `rest`, `next`, `cons`, `str`, `range`, the type tests (`vector?` is true and
-     `map?` false for both) and the literal checks, and on every host an entry behaves as that
-     vector under them (`conj`/`assoc` on an entry give a vector). The operations that do tell
-     them apart, `key`, `val`, `find`, `map-entry?`, `empty`, are not in the table; S4 adds them
-     on `ent` at the term level, and a CljM map-entry value (with `ιM`/`πM` mapping it to `ent`)
-     is a follow-up that changes `ansatz.clj-model`.
+   - **Map entries** (D15, Q14 resolved in S4). A map entry is its own value in both universes:
+     `ent e` in `Tm`, `vment k v` in `CljM.V` (its 16th constructor). `ιM (vment k v)` is
+     `ent (Entry.mk (ιM k) (ιM v))`, `πM (ent e)` is `vment` of the converted parts, and `wfM`
+     admits `vment` in value position; the round trip `πM ∘ ιM` covers it (`piM_iotaM_all`
+     gained the case). Iterating a map yields entries in both: CljCore at the term level (`seq`,
+     `first`, `rest`, `next` and `cons` onto any map never go through CljM), CljM in
+     `CljM.entriesC`. Every CljM operation that does not name `vment` treats it as the vector
+     `[k v]` (the match generator `vm` gives it the `vvec` arm), which is what every host does:
+     an entry is a 2-vector to `=`, `conj`, `assoc` (both give a vector), `nth`, `get`, `count`,
+     invocation and the type tests. The operations that tell them apart are `key`, `val`,
+     `map-entry?`, `find` (which gives an entry) and `empty` (nil for an entry). They are CljM
+     operations (`CljM.key`, `CljM.val`, `CljM.mapEntryQ`, `CljM.findV`, `CljM.empty`) and
+     CljCore primitives on terms (an entry may hold a closure), the latter tested against the
+     former on closure-free inputs. At the `Value` boundary an entry is the 2-vector.
 
    - λK's data enters through a separate `ιK : Datum → Tm`, which belongs to the bridge in
      klara-lk (§4.2).
@@ -849,6 +872,8 @@ Four normalizations connect them:
 (a/structure CljCore.VarCell [] (root (Option CljCore.Tm)) (stamp Nat) (dynamic Bool))
 (a/inductive CljCore.World [] (empty) (bind [g (List Nat)] [c VarCell] [rest World]))
 (a/inductive CljCore.Heap  [] (empty) (cell [id Nat] [vol Bool] [v Tm] [rest Heap]))
+;; as built since §10.14: the same finite maps, indexed (World a trie over the name's units,
+;; Heap a trie over the id with a count of cell writes)
 
 ;; The oracle: every choice Clojure leaves unspecified; every oracle is valid by construction.
 ;; A hashed collection iterates in its insertion order stably sorted by its keys' positions (a
@@ -914,7 +939,7 @@ Four normalizations connect them:
   former blanket no claim on hash order and on large map literals.
 - **What stays no claim.** Behaviour the model does not track at all: identity of data, compiler
   paths, unspecified operations on doubles.
-- **Laziness.** Eager under `quiet` (§1.4).
+- **Laziness.** Eager under `quiet` (§1.4); from S4b, forced on demand (§10).
 - **Resource limits** are outside `Allowed` (§3.7).
 
 **`ev`, frames and outcomes.**
@@ -956,7 +981,7 @@ Four normalizations connect them:
 (a/structure CljCore.Host []
   (tower      Tower)                         ; jvm | js
   (charIsStr  Bool)
-  (arrayMap   (=> Nat (=> Bool Bool)))       ; (entries, all keys keywords) → stays an array map
+  (arrayMap   (=> Nat (=> Bool Bool)))       ; (entries after an assoc, the new key a keyword) → stays an array map
   (hashOrd    HashOrd)                       ; any (quantified by the oracle) | fixed (a profile's order)
   (prims      (=> PrimOp (=> (List Tm) PrimRes)))
   (throwAny   Bool)
@@ -967,7 +992,7 @@ Four normalizations connect them:
   (arityCheck Bool)                          ; JVM throws ArityException; cljs pads (no claim)
   (staticReject Bool)                        ; compiling hosts reject non-tail recur; SCI does not (D11)
   (directLink Bool)                          ; false: late binding; true: redefinition is no claim
-  (chunk      Nat))                          ; 32 (with laziness, M4/M5)
+  (chunk      Nat))                          ; 32 on all five profiles (S4b, §10.4)
 ```
 
 **`hashOrd` becomes a constraint on the oracle.**
@@ -982,9 +1007,9 @@ Four normalizations connect them:
 |---|---|---|---|---|---|---|
 | `tower` | jvm | jvm | jvm | js | js | jvm (checked; primitives refuse doubles and BigInt) |
 | `charIsStr` | false | false | false | true | true | — (no chars) |
-| `arrayMap n kw` | n ≤ 8 | per operation, not a function of the final map (below); interim: n ≤ 8, and no order claim for 9–64 entries | n ≤ 8 | n ≤ 8 | n ≤ 8 | never (all maps hashed) |
+| `arrayMap n kw` | n ≤ 8 | n ≤ 8, or kw and n ≤ 64 (per operation, below) | n ≤ 8 | n ≤ 8 | n ≤ 8 | never (all maps hashed) |
 | `hashOrd` | any | any | any | any | any | fixed: canonical (λK `cmp`) |
-| `prims` | CljM ops through the embedding, plus throw refinements | as jvm112, but `merge`/`select-keys` on non-maps are no claim (M0's 1.13 rows) | = jvm112 (0 of 3066 contract instances differ, M0) | js column (numbers, equality) | = cljs | λK `primApply` through `ιK` (`lk/prim.clj:225-252`) |
+| `prims` | CljM ops through the embedding, plus throw refinements | the jvm112 table under `arrayMap`, `merge` on non-maps no claim (M0's 1.13 rows; `select-keys` on a non-map is no claim on every JVM profile) | = jvm112 (0 of 3066 contract instances differ, M0) | js column (numbers, equality) | = cljs, but `merge` on non-maps no claim (nbb follows 1.13) | λK `primApply` through `ιK` (`lk/prim.clj:225-252`) |
 | `throwAny` | false | false | false | true | true | true |
 | `defValue` | var | var | var | value | var | nil (Δ14) |
 | `setRoot` | throws | throws | throws | sets | sets | — (no dynamic vars) |
@@ -992,16 +1017,22 @@ Four normalizations connect them:
 | `arityCheck` | true | true | true | false | false | true |
 | `staticReject` | true | true | false | true | false | true (expander) |
 
-**The array-map rule is a known gap for 1.13.** Clojure 1.13 decides per operation:
-`PersistentArrayMap.assoc` stays an array map while the added key is a keyword and the array
-holds fewer than 64 entries, creation (`canBePAM`) requires the keys after the 8th to be keywords,
-and transients still promote at 8 (master `2cea6925`), while alpha11 keeps a 64-keyword `into`
-an array map (M0 `:order/kw-map-into-64`). So `(assoc (zipmap (range 8) (range 8)) :k 8)` is a
+**The array-map rule is per operation (Q13, resolved in S4 stage 2: D22).** Clojure 1.13 decides
+per operation: `PersistentArrayMap.assoc` stays an array map while the added key is a keyword
+and the array holds fewer than 64 entries, creation (`canBePAM`) requires the keys after the 8th
+to be keywords, and transients promote at 8 on master (`2cea6925`) but follow the assoc rule in
+alpha11 (M0 `:order/kw-map-into-64`). So `(assoc (zipmap (range 8) (range 8)) :k 8)` is a
 9-entry array map with mixed keys, which no function of `(entries, all keys keywords)`
-describes. Until `arrayMap` becomes a per-operation field, a jvm113 profile treats maps of 9–64
-entries as hashed: no order claim, which is sound, since the oracle can produce insertion order.
-The threshold comes from the Host; the copies of 8 in the code (§3.4 item 4) are right for the
-four profiles built.
+describes. `arrayMap` is therefore read per operation: `arrayMap n kw` says whether an array map
+that an assoc of a new key gives `n` entries stays one, `kw` being whether that key is a keyword;
+a literal or `array-map` is built as by assoc from `{}` (`createAsIfByAssoc`, `canBePAM`), so it
+is an array map when every entry passes at its position. Dissoc keeps an array map one, and the
+positions of its entries only decrease, so every array map's entries pass, and the rule over
+all entries is the rule for the new one. `arrayMap8` (n ≤ 8) gives jvm112, bb, cljs and nbb;
+`arrayMap113` (n ≤ 8, or kw and n ≤ 64) gives jvm113. The JVM table takes the rule as a parameter
+(`primsJvmA`). `hash-map` builds a hashed map whatever its size, on every profile. The 1.12
+reader of the harness loses a 9–64-entry literal's source order, which 1.13 keeps: on jvm113 such
+a literal is built in `litOrder`'s order (the oracle).
 
 **Hashing.**
 
@@ -1458,7 +1489,7 @@ The milestones:
 
 - **M1a = S1a, S1b, S2, S3** (about 4 weeks). An executable reference semantics for the special
   forms and state, conforming on the corresponding M0 probes.
-- **M1b = S4, S5.** The library and the host profiles on the full M0 corpus, plus the metatheory,
+- **M1b = S4, S4b, S5.** The library and the host profiles on the full M0 corpus, plus the metatheory,
   including the clocked big-step equivalence.
 - **M2 = S6, S7**, the Klara bridge, together with the denotation and translator adequacy (§5.1,
   §6), the renderer and the public document (§5.2, §5.3), and output (D8).
@@ -1524,7 +1555,8 @@ The Klara questions (Q1–Q5, Q11) block only the bridge, S6 and S7. M1a and M1b
   `with-redefs-fn` (values, old roots, roots set, the body called as a fn, the old roots
   restored in a `finally`), in the cljs expansion's order on the js profiles; a repeated var is
   no claim. `bound?` reads roots and frames.
-- **Atoms and volatiles** live in the heap, a log (a write puts the cell's new value in front).
+- **Atoms and volatiles** live in the heap, a log (a write puts the cell's new value in front;
+  as built since §10.14 a map from ids that counts the writes to cells, the same reads).
   `atom`/`volatile!` allocate (`alloc`), `reset!`/`vreset!` write (`store`), `deref` reads,
   `vswap!` is its expansion. `swap!` applies f in the model; on the JVM a write to the atom by f
   itself (the heap length changed) would make the compare-and-set retry, which is no claim; cljs
@@ -1562,10 +1594,143 @@ The Klara questions (Q1–Q5, Q11) block only the bridge, S6 and S7. M1a and M1b
   probes 2, 4, 5, 6 and 16, added in S3), `16-review`, `20-data-equality`,
   `50-dispatch-state-errors` and `90-followups`.
 
-**Every step's gate** includes the review probes (`corpus/16-review.cljc`: no `model-bug` on any
-profile), and every primitive `prims.edn` re-implements on terms is tested against its CljM
-original on closure-free inputs, since such copies can drop CljM's guards (as `itemAt`, `getVec`,
-`assocVec` and `nthTm` dropped the int-range guard).
+**S4, stage 1 as built** (map entries and the contract corpora; resources
+`ansatz/clj_core/{types,embed,eval,prims,prelude}.edn`, `ansatz.clj-core.front`, CljM in
+`src/ansatz/clj_model.clj` and `clj_model/colls.clj`; probes `corpus/21-entries-seqs.cljc`):
+
+- **Map entries** (D15, Q14). CljM has a map-entry value, `vment k v` (§3.4); `ιM`/`πM` map it to
+  and from `ent`, and the round trip covers it. CljCore's prelude gains `key`, `val`, `find`,
+  `map-entry?` and `empty`, primitives on terms tested against `CljM.key`, `CljM.val`,
+  `CljM.findV`, `CljM.mapEntryQ` and `CljM.empty`. `find` gives the stored key's entry, on every
+  host (`RT.find`, cljs `IFind`); on a set or a string it throws on the JVM and gives nil on cljs
+  (no claim). `count` of an entry is 2. `keys`/`vals` read entries with `key`/`val` and give a
+  seq (a `KeySeq`), not a lazy seq.
+- **Sequence kinds** (§3.2): `Kind` gains `lazy`, `cons t` and `realized`. `cons` and `conj` onto
+  a seq build `cons t` on both tables (the js table's `asList` is gone), `map`/`filter` give
+  `lazy`, and `seq`/`next` (`seq` of `rest`) realize a lazy seq: `seq` on the JVM, `realized` on
+  the js hosts. This fixes wrong claims no corpus had shown: before, `(rest (cons 1 '(2)))` was a
+  seq on every profile (every host gives the list), and `(rest (cons 1 [2 3]))` a list on the js
+  profiles (cljs gives an `IndexedSeq`). `decode` takes the profile (`ev/*host*`): a Cons cell
+  is a list on the js hosts; a hash-ordered seq or realized cells have no claimed value.
+- **Small sets on the js hosts.** cljs and nbb back a set of at most 8 elements with an array map,
+  so it iterates in insertion order, and `conj` appends. The S3 model claimed the stored order of
+  a literal, which is the JVM reader's (cljs agrees, nbb's reader keeps the source order). Now a
+  js profile iterates a small set in the order of its items, and builds every set literal or
+  constant of 2+ elements in the oracle's order (`litPerm`, front end `js-set-lit`).
+- **Wrong claims on the contract corpora** (`80-contract-model`, `81-contract-dsl`), now in the
+  model corpus. Before (profiles jvm112, bb, js, nbb): 24, 0, 9, 10 on the CljM corpus and 40, 0,
+  5, 5 on the DSL corpus; after: 0 on all. The causes:
+  - the front end took a macro that expands to nil or false (`(cond)`, `(or)`, `(and false)`)
+    for no macro call, and rejected every `cond` ("Can't take value of a macro"): 64 on jvm112;
+  - `(- 0)` and `(* 0 -7)` are -0, a double, on JS: no claim on the js profiles (their tower has
+    no integer -0; 8 per js profile);
+  - `seq`/`next` of `(map inc [0 1])` and `conj` onto it are `Cons` cells on cljs (an `IList`):
+    the sequence kinds above (5 per js profile);
+  - `nth` on a set throws on cljs whatever the index; the JVM gives a negative index's default:
+    no claim on the js profiles for `nth` of a set, a map or a scalar (1 per js profile);
+  - the small-set order (1 on nbb).
+- **Coverage.** With the hosts re-run (`results/results.edn`, 3838 probes), the model corpus
+  (`tools/clj-hosts/model-corpus.edn`, 3642 probes) has 0 `model-bug` and 0 `unresolved` on all
+  four profiles. The contract corpora are claimed at 52 %, 52 %, 42 %, 42 % (CljM's, 2033
+  instances) and 82 %, 81 %, 79 %, 79 % (the DSL's, 1033), for jvm112, bb, js, nbb; no section
+  of the S2/S3 corpus lost an agreement.
+- **The gate in CI.** The module test `clj-core-model-corpus-gate` runs the model corpus on the
+  four profiles against the committed host claims, with the runner's oracle search, and fails
+  on any `model-bug` (the verdict rule is `clj-hosts.verdict`, which `bb cljcore-compare` uses
+  too).
+
+**S4, stage 2 as built** (the library and the profiles on the full M0 corpus; resources
+`ansatz/clj_core/{types,eval,prims,prelude}.edn`, `ansatz.clj-core.{front,eval}`, the harness
+runner and `clj-hosts.verdict`):
+
+- **Prelude.** clojure.core's everyday library as Clojure source over the primitives, from
+  clojure.core 1.12 (the EPL module only, D19). Numbers: `quot rem mod / max min abs compare even?
+  odd? integer? pos-int? neg-int? nat-int?`. Names: `keyword symbol name namespace subs ident?`
+  and the simple/qualified predicates. Functions: `constantly complement comp partial juxt fnil`.
+  Collections: `list* ffirst fnext nfirst not-empty every? not-every? some not-any? distinct?
+  contains? dissoc disj hash-map array-map hash-set set peek pop subvec butlast nthnext nthrest
+  take-last reverse merge merge-with zipmap select-keys get-in assoc-in update update-in
+  reduce-kv update-vals update-keys frequencies group-by filterv run! doall dorun split-at
+  split-with max-key min-key sort sort-by`, and `map` of two and three collections. A second
+  library namespace, `clojure.string`, holds `join upper-case lower-case capitalize blank?
+  starts-with? ends-with? includes?`: the prelude switches namespace with `in-ns`, the front end
+  resolves `clojure.string/…` (`library-nss`), and its vars are as fixed as clojure.core's
+  (`isCore`).
+- **Lazy functions, eager under `quiet`** (§1.4), written as `map` and `filter` are so that S4b
+  replaces them together: `remove keep keep-indexed map-indexed take take-while drop drop-while
+  drop-last take-nth concat mapcat interleave interpose distinct partition partition-all
+  partition-by`, and `map` of two and three collections. `drop` of a vector is not lazy: a vector
+  is `IDrop` in 1.12 and in cljs 1.12, so it drops to its seq, or to `()`; a seq that may be
+  `IDrop` or not (a vector's seq, a range, an argument seq) is no claim there.
+- **`quiet` for unspecified calls.** A function whose number or order of calls of its function
+  argument differs between the hosts (`sort`'s comparator under TimSort, `max-key`'s key fn,
+  once per item on the JVM and twice per comparison on cljs) calls it under `quiet`, so an effect
+  there is no claim.
+- **`sort`** is stable on every host, so its result is the stable order of any comparator that
+  is a total preorder on the items. The prelude merge-sorts, then checks the comparator on every
+  pair of the result (signs reversed, a tie run contiguous and shared by all its members); other
+  comparators are no claim, as are more than 64 items (the check is quadratic). The comparator's
+  value is read as `Comparator.compare` and `fn->comparator` read it: a boolean asks again with
+  the arguments swapped, a long in the int range is its sign.
+- **Primitives** (`PrimOp` appended): `quot rem mod div max2 min2 abs compare keyword keyword2
+  symbol symbol2 name namespace subs subs3 upperCase lowerCase blankQ startsWithQ endsWithQ
+  includesQ dissoc disj containsQ hashMap setOf peek pop subvec charQ sequentialQ integerQ evenQ
+  oddQ merge2 jsQ lazyQ noMatch`, and the JVM `:inline` arities of `max min / abs compare quot
+  rem`. Maps and sets compare keys and elements with `=` (`eqTm`), as the hosts' do, so closures
+  may be values and keys; `conj` and `assoc` on maps and sets are on terms. `hash-map` builds a
+  hashed map of any size; `=` and the type predicates use an order-free projection to CljM
+  (`piMq`), so a small hashed map compares as CljM's map. `jsQ` gives the tower to the prelude
+  where cljs.core's definition gives another value (`reverse` of a vector is an `RSeq` there);
+  `lazyQ` tells a lazy seq or Cons cell from other seqs, as clojure.core's `instance?` checks do.
+  Strings are UTF-16 units; case and whitespace are decided on ASCII units only. `compare` gives
+  String.compareTo's difference on the JVM and its sign on cljs; values of two comparable types
+  throw `ClassCastException` (they cannot be identical); lists, maps and closures are no claim
+  (`compare` is 0 on an identical object). `identical?` is false for values of two host classes.
+  `get` gives the default for anything that is no lookup (`RT.get`, cljs `ILookup`), a closure
+  default included (`get-in`'s sentinel).
+- **Doubles.** The JVM table compares a double exactly from its bits (`<`, `<=`, `>`, `>=`,
+  `==`, `zero?`, `pos?`, `neg?`): NaN false, ±0 equal; the JVM converts a long to double first,
+  which rounds beyond 2^53: no claim there. Arithmetic on doubles stays no claim (R12). On the js
+  tower an integral double literal in the safe range is the integer (cljs reads `1.0` as `1`);
+  the other doubles stay no claim there.
+- **Front end.** `case` is the expression once, then `=` against each test constant (a list
+  groups alternatives); no match throws `IllegalArgumentException` (`noMatch`; cljs: an Error);
+  duplicates are rejected (on nbb as its reader reads them, `\a` and `"a"` alike); cljs compiles
+  a list inside a group as a call (M0 `:case/list-test-vector-value`): no claim on the js
+  profile. A direct `hash-map` call with computed arguments evaluates the keys first on the js
+  profile (cljs's macro, M0 `:order/hash-map-fn-args`).
+- **jvm113** (D22): the jvm112 table under `arrayMap113`, with `merge` on non-maps no claim
+  (`merge113`, which nbb's table applies too); §3.6.
+- **Resource limits (D14) in the harness.** A host result that hit a resource limit (a
+  `StackOverflowError`, an `OutOfMemoryError`, a JS `RangeError` for the call stack) is read as
+  `{:resource-limit true}`, whose verdict is `no-claim` (`clj-hosts.verdict/host-claim`). The
+  model has no stack: `run-move` takes a bound `*max-depth*` on the control terms the evaluation
+  context nests, and the runner sets it to 1500 (a non-tail recursion about 1400 deep), beyond
+  which the run is exhausted. `17-review-resource` (a caught overflow) and `22-laziness` (S4b)
+  stay hosts-only.
+- **Oracle search.** Every permutation of every consulted literal is tried when `(n!)^q ≤ 216`,
+  `n` the largest literal and `q` the literals consulted (an index ranges over `n!`, a literal of
+  `k` parts takes it mod `k!`); before, only literals of one size.
+- **Result** (`results/cljcore.md`, the full corpus of 3837 probes: all corpus files but the two
+  hosts-only ones; host claims `results/results.edn`): 0 `model-bug` and 0 `unresolved` on the
+  five profiles. Coverage, jvm112 / jvm113 / bb / js / nbb: contract instances 90 / 90 / 90 / 79 /
+  79 % (before: 62 / – / 62 / 55 / 55 %), hand probes 60 / 59 / 59 / 50 / 49 % (before: 42 / – /
+  41 / 36 / 35 %). The guesses of the S4 row (≥ 60 % and ≥ 35 %) are met on every profile. The largest remaining causes: longs beyond 2^53 and
+  doubles on the js tower, `hash`, the reader probes, transducers (`into` with a transducer),
+  `meta`, printing (`pr-str`, M2), double arithmetic, `char`/`int` casts, and `clojure.string`'s
+  regex functions.
+- **The gate** (`clj-core-model-corpus-gate`) runs the full corpus on the five profiles, with
+  4M moves per form instead of the report's 50M (a million-step loop and a 5000-deep lazy
+  nesting are then exhausted there).
+
+**Every step's gate** includes the model corpus (`tools/clj-hosts/model-corpus.edn`: no
+`model-bug` on any profile; since S4 the module test checks it in CI), with the review probes
+(`corpus/16-review.cljc`) and the contract corpora, and every primitive `prims.edn` re-implements
+on terms is tested against its CljM original on closure-free inputs, since such copies can drop
+CljM's guards (as `itemAt`, `getVec`, `assocVec` and `nthTm` dropped the int-range guard); S4
+stage 2's in `clj-core-s4-stage2-prims-agree-with-cljm`, where a term-level copy may claim where
+CljM does not (it refines CljM: hashed maps after dissoc, keys by `=`), and the host probes check
+those claims.
 
 Besides S6 and S7, M2 holds, in the order of §5.4:
 
@@ -1573,8 +1738,7 @@ Besides S6 and S7, M2 holds, in the order of §5.4:
 - the renderer and the public "Clojure Core Semantics" draft;
 - output (`emit`, D8).
 
-Laziness is not in M2: it is **M4/M5**. Until then infinite seqs stay out of scope, and M0's
-  `:lazy*`/`:chunk*` probes stay mostly no claim.
+Laziness is not in M2: it is **S4b**, in M1b (D16, §10.11), built (§10.13).
 
 **The first two steps are S1 (spike, then types) and S2 (evaluator and front end)**, both in M1a.
 
@@ -1624,21 +1788,32 @@ Laziness is not in M2: it is **M4/M5**. Until then infinite seqs stay out of sco
 | D2 | Typed children: nested `Tm` with `List`/`Option`/record children, subject to the S1a spike; chains only as a fallback, with an Ansatz gap filed | §3.1, §3.3, §8 |
 | D3 | Doubles as IEEE bit patterns; unspecified operations are no claim | §3.2 |
 | D4 | Unspecified choices through an oracle; the relational semantics quantifies over oracles; harness conformance is "some oracle produces it" | §3.5, §3.7, §7.2 |
-| D5 | Laziness is eager in v1 (`quiet`); infinite seqs are out of scope until M4/M5 | §1.4, §1.6, §8 |
+| D5 | Laziness is eager in v1 (`quiet`); infinite seqs are out of scope until M4/M5 (revised by D16: S4b, in M1b) | §1.4, §1.6, §8 |
 | D6 | Three universes, not merged, with the proved embedding chain `Value → CljM.V → Tm` and the `a/defn` contract as a theorem schema | §3.4 |
 | D7 | Small-step is the reference. Clocked big-step first, then the denotation with adequacy (merged with M2), then the renderer and the public document | §5 |
 | D8 | Output (`emit`) is not in M1; it comes in M2 (was Q6) | §1.5, §3.5, §8 |
-| D9 | Protocols, multimethods and records stay excluded until M4 (was Q7) | §1.6 |
+| D9 | Protocols, multimethods and records stay excluded until M4 (was Q7; multimethods since D26) | §1.6 |
 | D10 | Closure identity by activation stamps. The cljs/nbb function-object reuse probe remains an M0 follow-up (Q12) (was Q8) | §3.3 |
 | D11 | Static rejection is a claim only for compiling hosts (`staticReject`); for SCI hosts it is no claim (was Q9) | §3.6, §7.2 |
 | D12 | CljCore programs are a fragment decided by the front end: primitive type hints, `^:const` and computed metadata are outside it (no claim); corners at the syntactic edge are excluded there, not guarded in the evaluator | §1.1 |
 | D13 | Hash order is a position per key; a hashed collection iterates in its insertion order stably sorted by them (collision groups keep insertion order) | §3.5 |
 | D14 | A host run that hits a resource limit, even a caught one, is outside the claim; the theorems carry it as a hypothesis | §3.7, §7.2 |
-| D15 | Map entries are `ent` values wherever CljCore iterates a map; a CljM map-entry value (and `ιM`/`πM` for it) is a follow-up, needed before S4 adds `key`/`val`/`find`/`map-entry?` | §3.4 |
+| D15 | Map entries are `ent` values wherever CljCore iterates a map, and `vment` in CljM (Q14, resolved in S4: a new `CljM.V` constructor, which every operation that does not name it treats as the vector `[k v]`); `ιM`/`πM` map one to the other | §3.4 |
+| D16 | Real laziness moves from M4/M5 into M1b, as step S4b after S4 stage 2 and before S5 (revises D5); its design is §10, approved | §10 |
+| D17 | Lazy memo (Q15, Q16, Q21): states `pending`, `realizing`, `done`, `failed`; `failed` is terminal and a demand on it, or from inside the object's own thunk, is no claim on every profile; no `evaluated` state, so `realized?` of an inner LazySeq unwrapped by an outer one is no claim; Iterate and Cycle are heap objects with the same state machine | §10.2 |
+| D18 | Host fields (`Host.lz`) for differences in how much an operation forces, while they stay few (Q17) | §10.6, §10.7 |
+| D19 | Producers ported verbatim from clojure.core with attribution, into the EPL module only (Q18) | §10.4 |
+| D20 | S4b.3's producer list as proposed (Q19); transducers (`sequence`/`eduction`) are a follow-up after S4b (Q20) | §10.11 |
+| D21 | A1–A6 are the concurrency interface for Klara (Q22); jvm112 models Clojure 1.12.0 (before CLJ-2924, `74db134e`, first in 1.12.4), jvm113 1.13.0-alpha11 | §10.7, §10.8 |
+| D23 | Every no claim carries its cause, the rule that declined (`CljCore.Why` on the no-claim outcomes; the registry `ansatz.clj-core.causes`); a cause is metadata no rule reads; the gate fails on a no claim without a known cause | §11.1 |
+| D24 | The fragment boundary is a verdict of its own, `outside`, decided statically: reader probes, D12's forms, Ratio/BigInt/BigDecimal and host constants, interop, records/types/protocols, namespaces, `defmacro`, foreign macros, library redefinition | §11.2 |
+| D25 | Hash values are unspecified and not formalized: `hash` and its kin are no claim (`:hash/value`); hash order stays the oracle's (D13) | §11.3 |
+| D26 | Library additions: `float?`/`double?` per tower, transients copy on write (a stale one no claim), multimethods by `=` without hierarchies (revises D9 for multimethods); `reduce` over an Iterate under `quiet*` (A5); metadata and sorted collections deferred | §11.3 |
+| D22 | `Host.arrayMap` is read per operation (Q13, resolved in S4 stage 2): whether an assoc of a new key keeps an array map, from the entries after it and whether the key is a keyword; a literal is built as by assoc from `{}`; jvm113 is the jvm112 table under 1.13's rule | §3.6, §8 |
 
 ### 9.2 Open
 
-The numbering is kept stable; Q6–Q9 moved to §9.1. The **Klara questions (Q1–Q5, Q11) block only
+The numbering is kept stable; Q6–Q9, Q13 and Q14 moved to §9.1. The **Klara questions (Q1–Q5, Q11) block only
 the bridge** (S6, S7 in M2), not M1a or M1b.
 
 - **Q1. Small-map order (Δ9).** Keep canonical order (congruence of `=`) or insertion order
@@ -1662,7 +1837,969 @@ the bridge** (S6, S7 in M2), not M1a or M1b.
   - cljs and nbb function-object reuse for closure-free `fn*` (§3.3, D10);
   - the hash-order consistency probes (§7.3 item 16): run as `90-followups` F5 and S3's
     `15-evaluator` section "7.3 hash-order consistency" (done).
-- **Q13. The 1.13 array-map rule.** Model `Host.arrayMap` per operation (assoc, creation,
-  transients), or keep a jvm113 profile at "no order claim for 9–64 entries" (§3.6)?
-- **Q14. A CljM map-entry value** (D15): a new `CljM.V` constructor with its operations and proof
-  cases, or a flag on the two-element vector?
+- **Q15–Q22. Laziness (S4b).** Resolved in review: D17–D21 (§10.12).
+
+---
+
+## 10. Laziness (S4b)
+
+**Status: design approved in review (2026-11-30; the answers to Q15–Q22 are D17–D21, §10.12);
+S4b.1–S4b.4 are built, as §10.13 "S4b as built" records (S4b.5 is part of S5).** Revision 3 put real laziness in
+M4/M5 (§1.4, §1.6, D5). Review moved it forward into M1b, as step **S4b** between S4 and S5
+(D16). This section specifies it; where it differs from §1.4 and §3.5, it replaces them from S4b
+on.
+
+Sources: Clojure `~/Development/clojure` @ `2cea6925` (1.13 master), with 1.12.0 read from the tag
+`clojure-1.12.0`; ClojureScript **1.12.145**, read from the tag `r1.12.145` (the checkout's working
+tree is a 2016 snapshot and must not be used); SCI @ `0d38f0c9`. Host facts marked "probe" come
+from `tools/clj-hosts/corpus/22-laziness.cljc` (143 probes, run once on all five hosts on
+2026-11-30; the claims are in `tools/clj-hosts/results/laziness-hosts.md`) or from M0's
+`40-seqs-laziness.cljc`.
+
+### 10.1 What changes, in brief
+
+| | v1 (S3, S4 stage 1) | S4b |
+|---|---|---|
+| A lazy seq | the flat items of its eager realization, kind `lazy` | a heap object `lzy id` with a memo state (§10.2) |
+| Library producers (`map`, `filter`, …) | realized at the call under `quiet` | ported from clojure.core: `lazy-seq` bodies with their chunked branches (§10.4) |
+| When a thunk runs | at the call, under `quiet` (its effects are no claim) | when a demand reaches it, at the demand site: its effects, throws and reads are claims |
+| Chunking | no claim (`:chunk/*`) | exact, per source and per transformation, from `Host.chunk` (§10.4) |
+| Infinite seqs | out of scope (exhausted) | in scope; a program that demands infinitely many elements runs out of fuel (§10.5) |
+| Which `try` catches a realization error | no claim (`:lazyex/*`) | the `try` around the demand (§10.6) |
+| `quiet` | the eager realization frame | kept, narrowed: unported producers, and demands the hosts disagree on (§10.6) |
+| Concurrency | — | sequential; the memo's atomicity is an interface assumption for Klara (§10.8) |
+
+The rest of the model is untouched: the oracle, the frames `bound`/`try_`, the heap of atoms, the
+moves of §1.5.
+
+### 10.2 Representation
+
+**Design rule.** The model distinguishes exactly the host objects whose differences show at claim
+level: the item values; the predicates `seq?`, `list?`, `counted?`, `chunked-seq?`, `realized?`;
+the claim's `:list`/`:seq` tag; and *when* user code runs (effects, throws, reads). Identity of
+sequences stays no claim (§3.5). Pure arithmetic sources (ranges, `repeat`) are values; sources
+that memoize the result of user code (`LazySeq`, `Iterate`, `Cycle`) are heap objects.
+
+**Terms** (additions to the mutual block of §3.3):
+
+```clojure
+;; values
+(lzy     [id Nat])                        ; a heap object: a LazySeq, an Iterate node or a Cycle node
+(scons   [x Tm] [tl Tm])                  ; a Cons cell whose rest tl is any seq value, e.g. a lzy
+(chunked [xs (List Tm)] [tl Tm])          ; a ChunkedCons: a non-empty chunk, then the rest tl
+(rng     [start Int] [end (Option Int)] [step Int])  ; LongRange (JVM) / IntegerRange (cljs);
+                                          ;   end none: unbounded (the js `(range)`)
+(rep     [n (Option Nat)] [x Tm])         ; Repeat: n copies of x, or infinitely many
+;; runtime frame
+(forcing [id Nat] [ran Bool] [b Tm])      ; heap object id's pending computation b, running at the
+                                          ;   demand site; ran: the thunk has returned (seq being taken)
+
+(a/inductive CljCore.Kind [] … (cseq [k Nat]))  ; a vector's ChunkedSeq: k items left in its current chunk
+```
+
+- `scons x tl` arises only where the tail is not materialized: `cons` onto a `lzy`, and the
+  `(cons x (lazy-seq …))` cells that producers build. A Cons onto a materialized seq keeps S4's
+  flat `coll (cons t) items`. The two read alike through `first`/`rest`; the normal form
+  (flat whenever the tail is materialized) keeps S4 stage 1's code and proofs valid.
+- `chunked xs tl` is what a chunked branch builds (`chunk-cons`). Its `rest` drops one item inside
+  the chunk and gives `tl` after the last one (`ChunkedCons.more`; cljs `-rest`).
+- `rng` and `rep` hold no user code, so forcing them has no effect; they are values, and their
+  chunk structure is arithmetic (§10.4). Ranges over doubles, BigInts and ratios (`Range`) stay
+  no claim, since their elements are computed with double arithmetic (§3.2).
+- `isVal` holds for `lzy`, `rng` and `rep`, and for `scons`/`chunked` with value parts. `isData`
+  holds for none of `lzy`, `scons`, `chunked` (they may reach state); `rng` and `rep x` of data are
+  data. `forcing` is a frame, never part of a value.
+
+**Heap objects.** The heap gains a second kind of entry, in the same log and the same id space as
+atoms (allocation counter `a`):
+
+```clojure
+;; the memo state of a heap object's pending computation
+(a/inductive CljCore.LzSt []
+  (pending   [f Tm])        ; not run yet: f is a closure of no arguments
+  (realizing)               ; running: a `forcing id` frame is in the term
+  (failed    [ran Bool])    ; it threw: f itself (ran false), or taking the seq of f's result (ran true)
+  (done      [v Tm]))       ; realized: a LazySeq's seq (nil or a seq value), an Iterate node's seed,
+                            ;   a Cycle node's current seq
+
+(a/inductive CljCore.HObj []
+  (lazy [st LzSt] [sure Bool])               ; LazySeq; sure: realized at a time every host agrees on
+  (iter [f Tm] [st LzSt] [nxt (Option Nat)]) ; Iterate node: st computes the seed (f prev); nxt caches .next()
+  (cyc  [all Tm] [st LzSt] [nxt (Option Nat)])) ; Cycle node: st computes current (or (next prev) all)
+
+(a/inductive CljCore.Heap []
+  (empty) (cell [id Nat] [vol Bool] [v Tm] [rest Heap])   ; atoms and volatiles (S3)
+  (obj  [id Nat] [o HObj] [rest Heap]))                    ; lazy host objects (S4b)
+;; as built since §10.14: a map from ids to slots (a cell and an object), the same reads
+```
+
+The three objects share one state machine (D17); only what a completion produces differs.
+
+```
+            demand                     completes with v
+ pending f ────────▶ realizing ──────────────────────────▶ done v
+                         │ throws
+                         ▼
+                      failed ran          (terminal: a later demand is no claim)
+```
+
+- `done` and `failed` are terminal; a demand that meets `failed` is no claim on every profile
+  (D17, §10.2 "The memo on exceptions"). There is no transition out of `realizing` except through
+  the frame's completion. Every other transition is a move (§10.3).
+- **No state between "the thunk returned" and "its seq was taken".** The JVM has one (`sv` set,
+  `lock` still held: the inner LazySeq that an outer one unwraps through `sval`), and `realized?`
+  on it is false on the JVM hosts and true on the js hosts (probe `:lzr/inner-unwrapped`:
+  `[true false]` on clj-1.12, clj-1.13, bb; `[true true]` on cljs, nbb). The model writes such an
+  inner object `done s` with `sure` false, so `realized?` on it is no claim (D17).
+- **Why `sure`.** A LazySeq realized inside `quiet` (§10.6), or realized only through another's
+  unwrapping, was realized at a time or in a way the hosts do not agree on; `realized?` on it is no
+  claim.
+- **`failed ran`.** A thunk that threw leaves a LazySeq unrealized on every host (`realized?` false,
+  `:lzr/after-throw`). A thunk whose result is not seqable (`(lazy-seq 1)`) throws when its seq is
+  taken; afterwards `realized?` is false on the JVM (`lock` is still set) and true on cljs (`fn`
+  is nil), so for `ran` true it is no claim.
+
+**`lazy-seq` is a primitive, not a special form.** The front end intercepts the macro (as it does
+`binding`, §1.1) and translates `(lazy-seq body…)` to `(prim lazySeq [(fn* [] body…)])`.
+
+- The JVM expands it to `(new clojure.lang.LazySeq (^{:once true} fn* [] body))`, which is interop;
+  SCI analyzes it as a special form (`sci.impl.analyzer/analyze-lazy-seq`) whose node builds a
+  host `LazySeq`; cljs expands it to `(new cljs.core/LazySeq nil (fn [] body) nil nil)`.
+- The closure gives the lexical capture for free, and its activation gives the body's closures
+  their stamps (D10). The dynamic environment is not captured (§10.6).
+- `lazySeq` allocates `lazy (pending f) true` and gives `lzy id`: an allocation outcome, one move.
+- `^:once` (JVM locals clearing) is not modelled. It shows only when a thunk runs twice, which the
+  model makes no claim on (below).
+
+**What each operation does to a lazy seq.** Only `seq` forces a LazySeq; every other operation
+reaches one through `seq` (`first`, `rest`, `next`, `count`, `nth`, `=`, `empty?`, destructuring,
+`apply`'s spreading, `reduce`, `into`, `vec`, `doall`, `dorun`). Iterate and Cycle nodes are seqs
+themselves: `seq` gives the node, and `first`/`rest`/`next` force their state. Counts are user-code
+calls on an unchunked source; all five hosts agree unless the Forces column says otherwise.
+
+| Operation on `s = (map g (list 1 2 3))` | Forces | Probe | Model |
+|---|---|---|---|
+| creating `s`; `lazy-seq` | nothing | `:lzf/create-forces-nothing`, `:lzf/lazy-seq-body-unforced` | allocation |
+| `seq`, `first`, `rest`, `empty?` | the first cell | `:lzf/seq-forces-one`, `…/first-…`, `…/rest-…`, `…/empty?-…` | `seq` |
+| `next`, `second`, `nth 1` | two cells | `:lzf/next-forces-two`, `:lzf/second-forces-two`, `:lzf/nth-1` | `seq` of `rest` |
+| `nth n` past the end, `count`, `last`, `doall`, `dorun`, `vec`, `into` | all | `:lzf/nth-out-of-range`, `:lzf/count-forces-all`, … | prelude loops over `seq`/`next` |
+| `(doall 1 s)`, `(dorun 2 s)` | 2, 3 | `:lzf/doall-n`, `:lzf/dorun-n` | as `dorun n` walks: `seq` then `next` |
+| `[a b]` / `[a & r]` destructuring | 2 / 2 | `:lzf/destructure-2`, `…-rest` | `nth`; `seq`/`first`/`next` |
+| `seq?`, `sequential?`, `coll?`, `counted?`, `list?`, `realized?` | nothing | `:lzf/seq?-forces-nothing` | no demand |
+| `cons` onto `s` | nothing | `:lzf/cons-onto-lazy` | `scons x (lzy id)` |
+| `conj` onto `s` | **JVM hosts: the first cell; js hosts: nothing** | `:lzf/conj-onto-lazy` | `Host.conjSeqs` (`LazySeq.cons` is `RT.cons(o, seq())`; cljs `-conj` is `(cons o coll)`) |
+| `reduce` stopped by `reduced` at the 2nd item | 2 | `:lzf/reduce-early` | `reduce` checks `reduced` before demanding more |
+| `take 2` then `vec` | 2 | `:lzf/take-2` | `take` (1.12's: no look-ahead) |
+| `drop 2`; then `seq` | 0; 3 | `:lzf/drop-2-unforced`, `:lzf/drop-2-seq` | `drop`'s `lazy-seq` |
+| `=` against `[9 9 9]`, `'(9 9 9)`, either side | the cells up to the first mismatch | `:lzd/eq-lazy-left`, `:lzd/eq-vector-left`, `:lzd/eq-list-left`, `:lzd/eq-lazy-lazy` | lockstep (`ASeq.equiv`; `APersistentVector.doEquiv`'s iterator; cljs `equiv-sequential`); a longer side is found by demanding one more cell (`:lzd/eq-shorter-lazy`, `:lzd/eq-prefix-equal`) |
+| `hash`, `str`, `pr-str` | all | `:lzd/hash-forces-all`, `:lzd/str-forces-all`, `:lzd/pr-str-forces-all` | the JVM's `str` is `Object.toString`, which hashes; its value is no claim (hash), the forcing is claimed. `pr-str` is output (M2) |
+| `apply` of `(fn [& r])`, `(fn [a & r])`, `(fn [a b c d])` | 2, 3, 4 | `:lzd/apply-variadic`, `…-mixed`, `…-fixed` | `apply` demands `required + 1` cells for a variadic fn (`RestFn.applyTo`'s `RT.boundedLength`) and, for a fixed-arity fn, up to 21 cells to count the arguments (`AFn.applyToHelper`): all of them for a matching call |
+
+**The memo on exceptions.** On the JVM a thunk that throws leaves `fn` set: `force()` assigns
+`sv = fn.invoke(); fn = null`, and the throw skips both (`LazySeq.java`, 1.12.0 and master). cljs
+likewise (`(set! s (fn)) (set! fn nil)` in `sval`). So every host runs the thunk again at the next
+demand. What the re-run does differs:
+
+| Probe | clj-1.12, clj-1.13 | bb | cljs, nbb |
+|---|---|---|---|
+| `:lazyex/second-realization` (M0; the thunk closes over a local atom) | `[:first :second 1]`: the re-run throws, the atom is not incremented | `[:first () 1]` | `[:first :second 2]` |
+| `:lzx/reforce-closing-over-local` (throws once, then gives `[:ok]`) | `[:first :second 1]` | `[:first nil 1]` | `[:first (:ok) 2]` |
+| `:lzx/reforce-closed-thunk` (the same, closing over vars only) | `[:first [:ok] 2]`, as cljs | `[:first [] 1]` | `[:first [:ok] 2]` |
+| `:lzx/reforce-map-cell` (a `map` cell whose `f` throws once) | `[:first nil 1]`: the re-run sees `coll` cleared and gives an empty seq | `[:first nil 1]` | `[:first 7 2]` |
+| `:lzx/non-seqable-result` (`(lazy-seq 1)`, forced twice, then `realized?`) | `[:first nil true]` | `[:first nil true]` | `[:first :second true]` |
+
+- **JVM: `^:once` locals clearing.** `lazy-seq`'s fn is `^{:once true}`: the compiler clears its
+  closed-over fields at their last use in the first run. The re-run reads `nil` for them: in
+  M0's probe `(swap! nil inc)` throws, before the atom changes, and a `map` cell re-run finds its
+  `coll` cleared and silently gives an empty seq. A thunk that captures no locals (it reaches its
+  state through vars) re-runs faithfully, as on cljs.
+- **bb: the SCI node is cleared too.** SCI's `lazy-seq` node is a host `^:once` closure over the
+  analyzer's node and bindings (`(lazy-seq (t/eval ana ctx bindings))`); its re-run evaluates
+  nothing and gives `()` or `nil`, whatever the thunk.
+- **js hosts** re-run the thunk with its closure intact.
+- **A non-seqable result.** The JVM's `realize` sets `sv = null` before `RT.seq` throws, so the
+  next demand finds no thunk and no value and gives `nil` (realized). cljs stored the raw result
+  (`s`) and takes its seq again at each demand, which throws again.
+
+**The model (D17): a demand that meets `failed` is no claim, on every profile and for every
+heap object.** The hosts agree on a re-run only for a thunk that closes over no locals, and only
+four of the five (bb clears even that one); modelling that case would need a front-end flag and a
+Host field for a pattern no idiomatic program relies on. The first throw is a claim: it leaves the
+object `failed`, and the probes' first components (`:first`) are claimed. A non-seqable result
+throws at the first demand and leaves `failed true`.
+
+**Re-entrant forcing** (a thunk that demands its own LazySeq). The JVM's lock is a
+`ReentrantLock`, so the same thread re-enters `force()`, finds `fn` still set and runs the thunk
+again, nested; cljs has no lock and does the same. Each completed run overwrites the memo, so the
+outermost result wins: `:lzre/bounded-self-force` (a self-reference cut off by a counter) gives
+`[[1 2 :base] 3]` on clj-1.12, clj-1.13, cljs and nbb (the thunk captures no locals), `[[1] 1]`
+on bb. Unbounded self-reference overflows the stack on every host (a resource limit, §3.7). **The model answers no claim when a
+demand meets `realizing`.** This is the analogue of Haskell's `<<loop>>` (a black hole entered by
+its own thread) and of OCaml's `Lazy.Undefined` for a recursive force, which CljCore does not
+claim because the hosts do neither.
+
+**`realized?`** reads the state and forces nothing:
+
+| Object | `realized?` | Probe |
+|---|---|---|
+| LazySeq `pending`, `realizing`, `failed false` | false | `:lzr/fresh`, `:lzr/inside-own-thunk`, `:lzr/after-throw` |
+| LazySeq `failed true` (its result was not seqable) | no claim (JVM false, js true) | `:lzx/non-seqable-result` |
+| LazySeq `done` | true; no claim when not `sure` (realized under `quiet`, or only through an outer LazySeq's unwrapping) | `:lzr/after-seq`, `:lzr/empty-lazy`; `:lzr/inner-unwrapped` (no claim for the inner) |
+| Iterate node, Cycle node | whether its state is `done` (the head of `iterate` and of `cycle` is) | `:lzr/iterate-head`, `:lzr/iterate-rest`, `:lzr/cycle`, `:lzr/cycle-rest` |
+| `rep` | JVM hosts throw (`Repeat` is not `IPending`); js hosts false (`-realized?` is constantly false) | `:lzr/repeat` |
+| `rng`, `scons`, `chunked`, collections | throws (not `IPending`) | `:lzr/range`, `:lzr/cons-cell` |
+
+**Equality and hashing.** `=` with a lazy operand is a control primitive that steps to a lockstep
+walker in the prelude (one per tower if a probe ever separates them; so far one): demand the next
+cell of each side, left side first, compare the items with `=`, stop at the first mismatch or at
+the end of either side. This is what `ASeq.equiv`, the iterator loop of
+`APersistentVector.doEquiv` (a `LazySeq` is `IPersistentCollection` and not `Counted`, so the
+size test is skipped) and cljs `equiv-sequential` do: all the `:lzd/eq-*` probes agree on all
+five hosts. The `Counted` short-cuts (a vector against a `rng`, cljs's `counted?` test) apply
+only to sources without user code. `hash` and `str` demand every cell, in order.
+
+**Kinds of the cells** (replaces S4 stage 1's `realized`, which was no claim):
+
+| Value | `seq?` | `list?` | `chunked-seq?` | claim tag |
+|---|---|---|---|---|
+| `lzy` (LazySeq) | true | false | false | `:seq` |
+| `lzy` (Iterate, Cycle) | true | false | false | `:seq` |
+| `scons` | true | JVM false, js true (`IList`) | false | as `coll (cons t)` (§3.2) |
+| `chunked` | true | false | true | `:seq` |
+| `coll (cseq k)` | true | false | true | `:seq` |
+| `rng` | true | false | true | `:seq` |
+| `rep` | true | false | false | `:seq` |
+
+Probes: `:cht/list?-of-cells` (`[false false false false]` on the JVM hosts,
+`[true true false true]` on the js hosts: a `map` over a small vector builds Cons cells on cljs,
+see §10.4), `:chs/seq-of-vector-chunked?`, `:chs/chunked?-of-map`, M0 `:s4s/*`.
+
+### 10.3 Forcing in the evaluator
+
+**Demands.** A primitive that needs the seq of a heap object answers, instead of a value, a
+*demand* on it; `ev` turns the demand into moves. The primitive is retried afterwards: `ev`
+re-traverses from the root at each step (§3.5), so the retry is the same redex seen again, now with
+the object further along. Writing `D` for the redex that demanded object `id`:
+
+| Heap object `id` | Move |
+|---|---|
+| `pending f` | write `realizing`; the redex becomes `(do (forcing id false (f)) D)` |
+| `realizing` | `noClaim` (re-entrant, §10.2) |
+| `failed ran` | `noClaim` (D17) |
+| `done s` | the redex reads `s` |
+
+For an Iterate node the demand comes from `first`, `rest` or `next` (`Iterate.next()` calls
+`first()`, then allocates the next node once and caches it in `nxt`); for a Cycle node likewise
+with `current()`. The probes fix the counts: `(rest (iterate g 0))` and `(next (iterate g 0))`
+call `g` 0 times, `(rest (rest …))` once, `(nth … 5)` five times and a second `(nth … 3)` none
+(`:inf/iterate-calls-*`, `:inf/iterate-memo`); `cycle` takes the seq of its argument when it is
+called (`Cycle.create(RT.seq(coll))`; cljs `(seq coll)`), so one cell is forced before any use
+(`:inf/cycle-seqs-at-creation`).
+
+**The frame `forcing id ran b`.** It sits where the demand was made, so `b` runs in the demand
+site's context: its `bound` frames, its `try_` handlers, inside or outside `quiet`. `ran` says
+whether the thunk has returned. Its outcome function:
+
+- `b` is a value `v` and `ran` is false (a LazySeq's thunk returned `v`): the frame becomes
+  `forcing id true (seqU v)`, one move. `seqU` takes the seq of `v`, unwrapping nested LazySeqs
+  as `LazySeq.unwrap` and cljs's `-seq` loop do: it demands each one in turn and writes the ones
+  it realizes with `sure` false (§10.2).
+- `b` is a value `v` and `ran` is true: write `done v` (a LazySeq's seq; an Iterate node's seed, a
+  Cycle node's current, whose frames start with `ran` true) and leave `v`, which the enclosing
+  `do` drops; one move.
+- `b` throws `x`: write `failed ran` and throw `x` from the frame's place. The handlers around the *demand* see it: `:lzx/caught-at-force`,
+  `:lzx/not-caught-at-creation`, M0 `:lazyex/escapes-try`, all common.
+- every other outcome passes through, as through `bound`: `pub`, `setd` (a `set!` in a thunk sets
+  the binding of the demand site: `:lzb/set!-in-thunk`), `store`, `alloc`, nested demands,
+  `call`. `noClaim` is absorbing.
+
+**New outcomes.** `Out.oalloc [o HObj] [k Tm]` (allocate a heap object; `k` binds `lzy id`) and
+`Out.hw [id Nat] [o HObj] [k Tm]` (write a heap object). Both pass every frame: `bound`, `try_`,
+`forcing`, and `quiet`, which instead of turning them into `noClaim` clears `sure` in a LazySeq
+it writes (§10.6). `settle` applies them at the root.
+
+**Moves** (§1.5): allocating an object, starting a force, the step to `seqU`, completing a force
+and the retried primitive are one move each; the thunk's beta and the `do` that drops the frame's value are the
+usual ones. So forcing is a step, and the budget counts it.
+
+**`swap!`'s retry test** counts writes to atom cells only (S3 used the heap's length, which object
+writes would now change).
+
+### 10.4 Chunking
+
+**Sources.** Which sources yield chunked seqs, and the shape of their chunks (probe counts are the
+calls `(first (map g src))` makes, all hosts unless said):
+
+| Source | JVM hosts | js hosts | Model | Probes |
+|---|---|---|---|---|
+| vector, more than 32 items | `ChunkedSeq`: the 32-item leaves of the trie and the tail, aligned to multiples of 32 of the vector index | the same | `coll (cseq k)`, k = items left in the current leaf | M0 `:chunk/vector` 32; `:chs/vector-33` and `:chs/vector-tail` 40 (leaf 32 + tail 8) |
+| vector, at most 32 items | chunked (one leaf, the tail) | **unchunked**: `PersistentVector.-seq` gives an `IndexedSeq` of the tail for `cnt ≤ 32` | `cseq` on the JVM profiles, `seq ins` on the js profiles | `:lzx/throw-mid-chunk` (10 items: 4 calls then the throw, vs. 1 call and no throw), `:lzb/partial-chunked`, `:chs/seq-of-vector-chunked?` |
+| `rest`, `next`, `drop n`, `nthnext n` of a vector seq | stays in its leaf: the first chunk is shorter | the same (`-drop` on a long vector) | `cseq (k - 1)` | `:chs/rest-vector`, `:chs/next-vector` 31; `:chs/drop-vector`, `:chs/nthnext-vector` 27 |
+| `subvec` | unchunked (`APersistentVector.Seq`) | unchunked | `seq ins` | `:chs/subvec` 1 |
+| `(range n)`, `(range a b)`, `(range a b s)` over longs | `LongRange`: chunks of 32 from its current start; `rest`/`drop` re-base | `IntegerRange`: the same | `rng`, chunks `min(32, remaining)` from `start` | M0 `:chunk/range-100`; `:chs/rest-range`, `:chs/drop-range`, `:chs/range-start-step` 32 |
+| `(range)` | `(iterate inc' 0)`: unchunked | `IntegerRange` to `Number.MAX_VALUE`: chunked | JVM: an Iterate node; js: `rng 0 none 1` | M0 `:chunk/range-infinite` 1 vs 32; `:chs/chunked?-infinite-range` |
+| ranges over doubles | `Range`: aligned (`rest` keeps its chunk) | `Range`: re-based | no claim (double arithmetic) | `:chs/range-double` 32; `:chs/rest-range-double` 31 vs 32 |
+| lists, Cons cells, strings, maps, sets, `keys`, rest arguments | unchunked | unchunked | as now | M0 `:chunk/list`, `:chunk/set`; `:chs/string`, `:chs/array-map`, `:chs/hash-map`, `:chs/keys`, `:chs/rest-args` 1 |
+| `iterate`, `repeat`, `cycle`, `repeatedly` | unchunked | unchunked | Iterate / `rep` / Cycle / LazySeq | M0 `:chunk/iterate`; `:chs/repeat-n`, `:chs/repeat-inf`, `:chs/cycle` 1 |
+
+**`Host.chunk` = 32 on all five profiles**: the vector's branching factor, `LongRange`'s and
+`IntegerRange`'s `CHUNK_SIZE`, and the chunk of `chunk-buffer`s in the producers. One new field
+says which vectors seq to chunks: `Host.vecChunkMin` (the least count of a vector whose seq is
+chunked: 1 on the JVM profiles, 33 on the js profiles).
+
+**Transformations.** The producers are clojure.core's definitions, ported with their
+`chunked-seq?` branches. A chunked branch applies the function to the whole current chunk, left to
+right, before it returns the first cell, and builds `chunked`; an unchunked one builds
+`scons x (lzy …)`. The probes confirm the counts on all five hosts:
+
+| Producer | Chunk-preserving | Probes (`first`, chunked source of 100) |
+|---|---|---|
+| `map` (one collection), `filter`, `remove`, `keep`, `keep-indexed`, `map-indexed` | yes | M0 `:chunk/filter`, `:chunk/keep`; `:cht/remove`, `:cht/keep-indexed`, `:cht/map-indexed` 32; `:cht/map-map` 64 (two stages); `:cht/filter-sparse` 64 (the first hit is in the 2nd chunk); `:cht/filter-none` 100 |
+| `concat`, `lazy-cat`, `mapcat` | yes (`concat` re-chunks a chunked argument) | M0 `:chunk/mapcat`; `:cht/concat-chunked`, `:cht/lazy-cat` 32 |
+| `for` (`:when`, nested), `doseq` | yes (the macros' chunked expansions) | M0 `:chunk/for`; `:cht/for-when`, `:cht/for-nested` 32 |
+| `drop`, `rest`, `next` of a `chunked` | keeps the rest of the chunk | `:cht/drop-then-map` 63 (32 + 31) |
+| `take`, `take-while`, `partition`, `interleave`, `distinct`, `map` over two or more collections, `iterate`, `repeatedly`, `take-nth` | no: one cell per item; but they consume their source cell by cell, so a chunked source still realizes chunk-wise | M0 `:chunk/take-1`, `:chunk/map-two-colls` 1; `:cht/take-then-map` 1; `:cht/take-while-map`, `:cht/partition`, `:cht/interleave`, `:cht/distinct` 32 |
+| `nth`, `drop` past a chunk boundary, `some`, `reduce` with `reduced` | demand chunk by chunk | `:cht/nth-32`, `:cht/second-chunk-via-rest` 64; `:cht/some-chunked` 64; `:cht/reduce-early-chunked` 32 |
+| `sequence` with a transducer | `chunkIteratorSeq`: 32 items plus one look-ahead | M0 `:chunk/sequence-xform` 33: stays no claim in S4b; transducers are a follow-up (D20) |
+
+**Chunk primitives.** `chunked-seq?`, `chunk-first` (a chunk value: the items, as a `coll`
+of a new kind `chunk`), `chunk-rest`, `chunk-next`, `chunk-cons` and `count`/`nth` on a chunk
+become primitives; the producers' `chunk-buffer`/`chunk-append` loops become one internal
+primitive application per item, in order (`(chunk-cons (chunk-map f c) (map f (chunk-rest s)))`),
+so the effects and the point where a throw stops the chunk are the same
+(`:lzx/throw-mid-chunk`: on the JVM hosts the 4th call throws and `first` throws). User code that
+calls `chunk-buffer`, `chunk-append` or `.nth` on a chunk is interop or a mutable buffer: no
+claim. `for` and `doseq` are intercepted by the front end (§1.1) and translated to the model's
+ports of their expansions.
+
+**Porting the producers** (D19): they are copied verbatim from clojure.core, with attribution,
+into the EPL-1.0 module only, in the header style `prelude.edn` already uses (clojure.core's
+notice and "Derived from clojure/core.clj", `prelude.edn:1-10`); interop in their bodies becomes
+the chunk primitives above. Nothing Clojure-derived goes into the Apache-licensed part of
+Ansatz. A js profile uses the cljs definition where the two differ (§10.7).
+
+### 10.5 Infinite sequences
+
+- **Sources.** `(range)` (per profile, §10.4), `iterate`, `repeat`, `cycle`, `repeatedly`, and any
+  recursive `lazy-seq` (`(fn nat [n] (lazy-seq (cons n (nat (inc n)))))`, M0 `:lazy/lazy-seq-fn`)
+  produce cells only on demand; `lazy-cat`, `concat`, `map` over several of them likewise. The
+  probes in `22-laziness` section "infinite sources" agree on all five hosts.
+- **The step semantics stays deterministic.** A demand, its frame and its completion are moves of
+  `step`, which stays a function of the configuration (and the oracle, unused here). Nothing about
+  forcing is a choice.
+- **The clock stays sound.** Divergence is running out of fuel, as before: `(count (range))` or
+  `(last (iterate inc 0))` demands forever and is `exhausted` at every budget, which is no claim
+  (the host loops or times out; `timeout` is no claim). A program that demands a finite prefix
+  needs a finite budget, and `run_mono` (S2) gives the same result for every larger one. There is
+  no step that "evaluates an infinite seq": `rng 0 none 1`, `rep none x` and an Iterate node are
+  finite terms.
+- **Observation.** The harness realizes a returned seq up to 1001 items (`norm-seq`:
+  `(doall (take 1001 xs))`, then 1000 items and `:more`), *after* the probe's function returned and
+  outside its `try`, capturing output; a throw there is the probe's claim (M0
+  `:lazyex/returned-throws-on-realize`, `:lzx/throw-at-observation`). The model runs the same
+  observation as a prelude function `observe` after the probe's thunk (§7.1 step 3), and `claimOf`
+  (§3.7) reads realized objects through the heap and cuts at 1000 items, so `(map inc (range))`
+  (M0 `:lazy/infinite-result`) is a claim. `ObsC` is defined on the observed result.
+
+### 10.6 Interaction with the state model
+
+**Dynamic bindings.** A thunk does not capture the dynamic environment; it sees the bindings of
+its demand site, because the `forcing` frame is placed there and `ev` extends `dyn` at the `bound`
+frames on the way down (§3.5). This is the classic escape, and it is what every host does:
+
+| Probe | Result (all hosts) |
+|---|---|
+| `:dyn/lazy-escapes-binding`, `:lzb/created-inside-forced-outside` (created inside `binding`, realized outside) | the root: `[1 1]` |
+| `:lzb/created-outside-forced-inside` | the binding: `[2 2]` |
+| `:lzb/partial-unchunked` (first item inside the binding, the rest outside) | `[2 [2 1]]` |
+| `:lzb/partial-chunked` (the same over a 2-item vector) | JVM hosts `[2 [2 2]]` (one chunk), js hosts `[2 [2 1]]` (a small vector is unchunked) |
+| `:lzb/set!-in-thunk` | the binding at the demand site is set |
+
+`bound-fn` and binding conveyance to other threads are not in M1.
+
+**Vars and atoms** are read when the thunk runs: a redefinition between creation and realization
+is seen (`:lzb/var-redef-between`, M0 `:rev/lazy-sees-redefinition`; cljs has no
+`alter-var-root`), and so is an atom's new
+value (`:lzb/atom-read-at-force`). With the demand point modelled, these reads are claims; §1.4's
+rule that made them no claim applies only inside `quiet`.
+
+**`quiet` remains, narrowed** to realizations whose timing the model does not know:
+
+1. **Unported producers** (transitional). A library function not yet ported lazily keeps v1's
+   eager realization under `quiet`, so the gate never sees a wrong claim while S4b proceeds one
+   producer at a time. Its result is a LazySeq in state `done` with `sure` false.
+2. **Demands the hosts disagree on.** Where a probe shows the hosts force different amounts and the
+   difference is not worth a Host field, the primitive realizes under `quiet`. `22-laziness`
+   found no such case: `=`, `hash`, `str`, `apply`, `nth`, destructuring and the producers force
+   the same amounts on all five hosts, and the one difference, `conj`, gets a Host field. The
+   mechanism stays for operations not probed yet.
+3. Inside `quiet`, a demand still forces (a `forcing` frame inside `quiet`), object writes pass
+   with `sure` cleared, and the thunk's state changes, throws and reads are no claim, as in v1.
+
+**Errors at realization** are thrown at the demand site, through the `forcing` frame: the `try`
+around the demand catches them, the `try` around the creation does not, and a `finally` around the
+creation runs before the thunk (`:lzx/finally-runs-before-force`: `[:finally [:elem 1]]` on all
+hosts). A throw part-way through a chunk leaves the object `failed` and the effects of the
+chunk's earlier calls done.
+
+**Outcome machinery.** Besides `Out.oalloc`/`Out.hw` (§10.3) nothing changes: `noClaim` absorbs,
+`exhausted` is the budget, `thrown` crosses `forcing` as described, and `Allowed` (§3.5) is
+unchanged, since forcing consults no oracle.
+
+**Interplay with hash order.** A lazy seq over a hashed map or set iterates in the oracle's order
+(§3.5); the oracle is a function of the keys, so realizing later does not change the order.
+
+### 10.7 Profiles
+
+| | jvm112 (Clojure 1.12.0) | jvm113 (1.13.0-alpha11) | bb (1.12.200: SCI over its bundled JVM library) | cljs (1.12.145) | nbb (1.6.215: SCI, cljs library) |
+|---|---|---|---|---|---|
+| LazySeq | `ReentrantLock`; non-volatile `lock` read on the fast path (§10.8, A3) | `ReentrantLock`; `volatile` `lock` (CLJ-2924) | the host's, built by SCI's `lazy-seq` node (its Clojure patch level not checked) | no lock (single-threaded) | cljs's, built by SCI's node over a plain fn |
+| `Host.chunk` | 32 | 32 | 32 | 32 | 32 |
+| `Host.vecChunkMin` | 1 | 1 | 1 | 33 | 33 |
+| `(range)` | `(iterate inc' 0)` | the same | the same | `IntegerRange` to `MAX_VALUE` | the same |
+| re-demand after a throw (`failed`) | no claim | no claim | no claim | no claim | no claim |
+| `realized?` of an unwrapped inner LazySeq | no claim | no claim | no claim | no claim | no claim |
+| `Host.conjSeqs` (`conj` onto a LazySeq forces it) | true | true | true | false | false |
+| `realized?` of `repeat` | throws | throws | throws | false | false |
+| re-entrant demand | no claim | no claim | no claim | no claim | no claim |
+
+- The versions are the ones the harness runs (`tools/clj-hosts/deps.edn`: Clojure 1.12.0, as
+  Ansatz pins; 1.13.0-alpha11; ClojureScript 1.12.145). jvm112 therefore models **1.12.0**, before
+  the CLJ-2924 fix; jvm113 models alpha11, which has it. The sequential behaviour of every probe
+  is the same on both (§10.8, A3).
+- bb differs from jvm112 only where SCI's `^:once` node runs a second time: its closure holds the
+  analyzer's node and bindings, so every re-run is cleared, even of a thunk that closes over no
+  locals (`:lzx/reforce-closed-thunk` gives `[:first [] 1]`, `:lzre/bounded-self-force`
+  `[[1] 1]`). The model makes both no claim on every profile, so bb is jvm112 here.
+- nbb is cljs here: SCI's cljs branch builds `cljs.core/LazySeq` over an ordinary fn.
+- The new fields go into a sub-record `Host.lz : LzProfile` to keep §3.6's table readable.
+  Klara's profile `K` would need values for them; that is Klara's to decide (§10.8).
+
+### 10.8 Concurrency: the interface Klara may rely on
+
+CljCore's semantics is sequential (§1.5): one thread, and a heap object's computation runs inside
+the one `forcing` frame that started it. CljCore does not model a second forcer. What it states, as
+the interface for a memory model built on top (Klara's, §4), without fixing that model:
+
+- **A1. Linearizable memo.** Each heap object's transitions (§10.2) are atomic: a reader sees
+  `pending`/`failed`, `realizing`, or a completed state, never a torn one.
+- **A2. At most one running computation per object.** A demand that meets `realizing` from another
+  thread waits until the state leaves `realizing` (the JVM's `ReentrantLock`); from the same thread
+  it is CljCore's re-entrant case (no claim).
+- **A3. Publication.** A completed state happens-before every later read of it. Verified against
+  the Clojure history: in 1.12.0 to 1.12.3 (tags `clojure-1.12.0` … `clojure-1.12.3`)
+  `LazySeq.lock` is a plain field, and `seq()` reads it, then `s`, without taking the lock once it
+  is null; `sval()` likewise tests the plain `fn`. A thread may therefore see `lock == null` before
+  the write of `s`. Commit `74db134e` ("CLJ-2924 - LazySeq - fix visibility issues with
+  non-volatile reads", 2025-12-09) makes `lock` `volatile`, reads `s` only after a read of `lock`
+  and drops the unlocked `fn` test. The first tags that contain it are `clojure-1.12.4`
+  (2025-12-10) and, on the 1.13 line, every tag from `clojure-1.13.0-alpha1` on. jvm112 models
+  1.12.0 (§10.7), so a jvm112 memory model must either assume A3 or treat that read as racy;
+  jvm113 (alpha11) gives A3 through the volatile.
+- **A4. Failure releases.** A throwing computation leaves the object `failed` and releases
+  waiters, which then run the thunk again themselves (JVM: a second thread re-runs the `^:once`
+  fn with its locals possibly cleared). CljCore makes that re-run no claim (D17), sequentially as
+  well.
+- **A5. Iterate and Cycle are racy memos.** Their state fields are `volatile` without a lock
+  (`Iterate.first()`, `Cycle.current()`): two threads may both run `f`. Their docstrings require
+  `f` to be free of side effects; CljCore's sequential claims carry over only for such `f`.
+- **A6. The dynamic environment is the forcer's** (§10.6): a LazySeq realized on another thread
+  sees that thread's bindings (conveyed by `future`/`binding-conveyor-fn` on the JVM).
+- cljs and nbb are single-threaded: A1–A6 hold trivially.
+
+The JVM probe `:lzc/two-futures-force-once` (two futures realize one LazySeq whose thunk sleeps)
+gives `[(1) (1) 1]` on clj-1.12, clj-1.13 and bb: one run, as A2 says.
+
+For comparison: Haskell blocks other threads on a black hole and raises `<<loop>>` (`NonTermination`)
+for its own; GHC's lazy black-holing may evaluate a thunk twice, harmless because it is pure.
+OCaml 5's `Lazy.force` never blocks: a recursive or concurrent force raises (`Lazy.Undefined`; the
+concurrent case is documented as raising too) **(recalled)**. Lean's `Thunk` is pure in the logic
+(`Thunk.get (Thunk.mk f) = f ()`), and its memo is a runtime matter (`lean_thunk_get`)
+**(recalled)**. Clojure's LazySeq is none of these: it blocks other threads, re-enters for its own,
+and memoizes the results of effects. That is why CljCore states the memo as heap state, not as a
+pure suspension.
+
+### 10.9 Metatheory (S5)
+
+What S4b changes in the invariants and theorems of S5 (§8):
+
+| Property | Change |
+|---|---|
+| Determinism (`step` is a function per oracle) | unchanged: forcing consults no oracle |
+| `run` monotone in fuel (`run_mono`) | unchanged: its proof uses only that `move` is a function (as for S3's outcomes) |
+| `WS` | extended to the heap: every term in a heap object is closed (`WSHeap`); preserved because the closures a demand stores are values of a closed term |
+| Heap well-formedness | new `HWF a h t`: every `lzy id` and `cell id` in `t` and `h` has `id ≤ a` and an entry of its sort (an id is an atom or an object, never both) |
+| Frame coherence | new `FC h t`: an object is `realizing` iff exactly one `forcing id` frame occurs in `t`, in evaluation position; frames never occur inside values or under binders. Preserved by `step`; it is what makes "a demand meets `realizing`" mean re-entrance |
+| Monotone objects | new: heap logs only grow; an object's state moves along §10.2's diagram (`done` and `failed` terminal); `sure` only goes from true to false |
+| Progress | extended: a demand on `pending` steps, on `realizing` or `failed` halts with `noClaim`, on `done` the retried primitive steps |
+| Context lifting (`lift-step`/`lift-star`) | adds the `forcing` frame (and `quiet`'s new arms) |
+| `noClaim` absorbing | extended to `forcing` |
+| Clocked big-step (§5.1) | new rules for a demand (below); equivalence with `run` as before |
+| Observation (`ObsC`, §3.7) | defined after `observe` (§10.5), reading realized objects through the heap |
+
+**Big-step rules for a demand** (configurations carry the heap; `⇓` with its clock as in §5.1):
+
+```
+h(id) = lazy (pending f) σ   ⟨h[id ↦ realizing], (f)⟩ ⇓ ⟨h₁, val v⟩
+⟨h₁, seqU v⟩ ⇓ ⟨h₂, val s⟩   ⟨h₂[id ↦ done s], D⟩ ⇓ o
+──────────────────────────────────────────────────────────── Force      (D a redex that demands id)
+⟨h, D⟩ ⇓ o
+
+h(id) = lazy (pending f) σ   ⟨h[id ↦ realizing], (f)⟩ ⇓ ⟨h₁, thrown x⟩
+──────────────────────────────────────────────────────────────────── Force-throw
+⟨h, D⟩ ⇓ ⟨h₁[id ↦ failed false], thrown x⟩
+
+h(id) = lazy (pending f) σ   ⟨h[id ↦ realizing], (f)⟩ ⇓ ⟨h₁, val v⟩   ⟨h₁, seqU v⟩ ⇓ ⟨h₂, thrown x⟩
+──────────────────────────────────────────────────────────────────────────────────────── Force-seq-throw
+⟨h, D⟩ ⇓ ⟨h₂[id ↦ failed true], thrown x⟩
+
+h(id) = lazy st σ,  st = realizing  or  st = failed r
+────────────────────────────────────────────────── Force-stuck
+⟨h, D⟩ ⇓ noClaim
+```
+
+plus the rule that reads a `done` memo, and the same rules for Iterate and Cycle nodes (without
+the `seqU` premise). The clocked evaluator charges the moves of §10.3, so the equivalence theorem keeps its form
+(`c ⇓ o ↔ ∃ n, run H or n c = o` for `o ≠ exhausted`). A divergent demand has no derivation, as
+any divergent program.
+
+**Optional, if cheap:** *memo transparency*: for an object whose computation is inert (no state
+change, throw, read of state, or demand on itself), running it at each demand instead of once
+gives the same result up to `realized?`. This is the statement that justifies Lean's view of
+`Thunk` for that fragment, and it would let a denotation (§5.1) treat inert lazy seqs as streams.
+
+**Regression property (tested, not proved):** wherever v1 claimed, S4b claims the same. The gate
+checks it on the model corpus (no section loses an agreement); a theorem relating `quiet`'s eager
+realization to the lazy one would need a simulation between flat and cell representations and is
+not planned.
+
+**Klara bridge.** λK's library is eager (Δ8, Δ16). Under S4b, Δ16's witness (`(try (map f xs)
+(catch …))` with a throwing `f`) becomes a CljCore claim that differs from λK's, as the register
+says; Theorem B's monitor must stop at a lazy producer whose function is not inert. That is a
+Klara-side guard, listed here only because S4b makes it observable.
+
+### 10.10 Regularity: what stays no claim, what becomes a claim
+
+**Outside the claims, and why:**
+
+| Behaviour | Why | Treatment |
+|---|---|---|
+| A demand that meets its own `realizing` object | the hosts re-run the thunk nested (outermost result wins) or overflow the stack; bb's re-run is cleared | no claim (D17) |
+| Any demand on a `failed` object (a re-demand after a throw), on every profile | JVM: `^:once` locals clearing makes the re-run see cleared fields (compiler-dependent); bb clears every re-run; js re-runs faithfully | no claim (D17) |
+| `realized?` of a LazySeq realized under `quiet`, or only through an outer LazySeq's unwrapping | realization time not shared by the hosts; the JVM keeps the inner one locked (`realized?` false), cljs marks it realized | no claim (`sure`, D17) |
+| `realized?` after a thunk's non-seqable result threw | JVM false (lock still set), cljs true | no claim (`failed true`) |
+| Transducers (`sequence`, `eduction`), `chunk-buffer`/`chunk-append`/`.nth` on chunks in user code | look-ahead (33), mutable buffer, interop | no claim; transducers are a recorded follow-up after S4b (D20) |
+| `with-meta` on a LazySeq | the JVM realizes it (`new LazySeq(meta, seq())`); cljs copies the unrun `fn` into the new object, so the thunk may run twice | no claim (metadata, §1.1) |
+| Ranges over doubles, BigInts, ratios | double arithmetic; JVM `Range` aligned vs cljs re-based | no claim |
+| Holding the head, deep nesting of lazy seqs | memory and stack (`:stack/nested-lazy` overflows on four hosts, 5000 on bb) | resource limit, outside the claim (D14) |
+| Two threads | concurrency is M5 / Klara | §10.8 |
+| Printing beyond `str` | output | M2 (D8) |
+
+**M0 and S4 probes that become claims** (when the corresponding producers are ported; they are
+then added to the model corpus):
+
+- `40-seqs-laziness`, now in the model corpus: `:lazy/basic`, `:lazy/lazy-seq-fn`,
+  `:lazy/unrealized`, `:lazy/realized-after-first`, `:lazy/empty-lazy`, `:lazy/count-long-range`,
+  `:lazy/infinite-result`, `:lazy/reduced`, `:lazy/partition` and `:lazy/dedupe-distinct` (when
+  `partition`, `dedupe`, `distinct` are ported); all `:chunk/*` except `:chunk/sequence-xform`
+  (transducers) and `:chunk/output-trace` (output, M2), with `:chunk/range-infinite` per profile;
+  `:seqty/*`; `:lazyex/escapes-try`, `:lazyex/returned-throws-on-realize`,
+  `:lazyex/realized-once`. `:lazyex/second-realization` stays no claim on every profile (D17).
+- `10-evaluation`: `:order/for-is-lazy` (was "the macro for"), `:dyn/lazy-escapes-binding` (was a
+  read inside `quiet`).
+- `16-review`: `:rev/lazy-sees-redefinition` on jvm112, bb, nbb (with `constantly`).
+- `21-entries-seqs`, js profiles: `:s4s/seq-lazy`, `:s4s/seq-lazy-list-q`, `:s4s/next-lazy`,
+  `:s4s/seq-filter`, `:s4s/destructure-lazy-rest`, `:s4s/apply-lazy-rest-list-q` (S4's
+  `realized` kind gives way to `scons`/`chunked`).
+- `60-strings-names`: `:strof/lazy-seq` on the js profiles (the JVM's value is a hash).
+- The contract corpora's "an empty lazy seq: no claim" notes (`:rest/any`, `:drop/any`,
+  `:self/rest` in `80-contract-model`) become claims once `rest`/`drop` give `lzy` objects.
+- All of `22-laziness` except the rows above: `:lzx/reforce-*` and `:lzx/non-seqable-result`
+  (claimed up to the first throw, so no claim as a whole), `:lzr/inner-unwrapped`,
+  `:lzre/bounded-self-force`, `:lzc/two-futures-force-once`, and the ranges over doubles
+  (`:chs/range-double`, `:chs/rest-range-double`).
+
+**Claims that change:** none known. A v1 claim was only made where realization was pure and
+terminating and read nothing a later realization could see differently, and there the lazy result
+has the same items (§1.4). The gate enforces it.
+
+### 10.11 Build plan
+
+| Step | Content | Exit criterion | Size |
+|---|---|---|---|
+| **S4b.0** | This section reviewed; `22-laziness.cljc` and its host claims committed (done with this proposal) | decided | — |
+| **S4b.1** | Types: `lzy`, `scons`, `chunked`, `rng`, `rep`, `forcing`, `Kind.cseq`, `LzSt` (four states), `HObj`, `Heap.obj`, `Out.oalloc`/`Out.hw`, `Host.lz` (`vecChunkMin`, `conjSeqs`); `subst`/`lift`/`ws`/`erase`/`stamp`/`isVal` arms; `ιM`/`πM` unchanged (`πM` answers none on `lzy`) | kernel-checked; S1b–S4 tests green | 280–380 |
+| **S4b.2** | Evaluator: `lazySeq`, demands from `seq`/`first`/`rest`/`next` and Iterate/Cycle, the `forcing` frame with `seqU`, `settle` arms, `quiet`'s new arms, atom-write counting for `swap!`, `realized?`; decode through the heap | the model corpus unchanged (no lost agreement); `:lzf/*`, `:lzr/*`, `:lzx/*`, `:lzb/*` claimed on their profiles, up to the no-claim rows of §10.10 | 450–650 |
+| **S4b.3** | Prelude, ported verbatim from clojure.core with attribution into the EPL module only (`prelude.edn`'s header style; D19): `lazy-seq`-based `map` (1–n colls), `filter`, `remove`, `keep`, `keep-indexed`, `map-indexed`, `take`, `take-while`, `drop`, `drop-while`, `concat`, `lazy-cat`, `mapcat`, `range`, `iterate`, `repeat`, `cycle`, `repeatedly`, `doall`, `dorun`, `partition`, `interleave`, `distinct`; the chunk primitives; `for`/`doseq` intercepts; `=`/`hash`/`str` lockstep walkers; `apply`'s spreading | `40-seqs-laziness` and `22-laziness` in the model corpus: no `model-bug`, coverage reported | 700–900 |
+| **S4b.4** | Harness: `observe` in the runner (§10.5); the host claims of `22-laziness` in `results/` (a full `bb hosts` + `bb classify`) | `bb cljcore-compare` clean on the whole model corpus | 100–150 |
+| **S4b.5** (in S5) | The invariants and rules of §10.9 | kernel-checked | +400–600 on S5 |
+
+Time: about 2 weeks for S4b.1–S4b.4 (a guess). S4b starts after S4 stage 2, since both edit
+`eval.edn` and `prelude.edn`, and before S5.
+
+**Follow-ups after S4b** (recorded, not scheduled): transducers, i.e. `sequence` and `eduction`
+with `chunkIteratorSeq`'s 32 + 1 look-ahead (M0 `:chunk/sequence-xform`), and the rest of the
+lazy library beyond the S4b.3 list, which stays eager under `quiet` until then (D20).
+
+### 10.12 Questions resolved in review
+
+The user approved the design on 2026-11-30 with these answers; they are D17–D21 in §9.1.
+
+- **Q15 (D17). Re-demand after a throw, and re-entrance: no claim on every profile.** `failed`
+  is terminal; the closed-thunk flag and `Host.lzRetry` of the first draft are dropped, although
+  `:lzx/reforce-closed-thunk` agrees on four hosts. A demand from inside the object's own thunk is
+  no claim.
+- **Q16 (D17). No `evaluated` state.** The states are `pending`, `realizing`, `done`, `failed`.
+  `realized?` of an inner LazySeq unwrapped by an outer one is no claim (it is written `done` with
+  `sure` false); `Host.lzEvalRealized` is dropped.
+- **Q17 (D18). Host fields** for differences in how much an operation forces, while they stay
+  few (now `conjSeqs`; `vecChunkMin` is a chunking field), in `Host.lz`; `quiet` only for
+  unported producers and for differences not worth a field.
+- **Q18 (D19). The producers are ported verbatim from clojure.core**, with attribution, into
+  the EPL-1.0 module only, in `prelude.edn`'s existing header style. Nothing Clojure-derived
+  goes into the Apache-licensed part of Ansatz.
+- **Q19 (D20). S4b.3's producer list** as proposed (§10.11).
+- **Q20 (D20). Transducers later**: `sequence`/`eduction` and their look-ahead are a follow-up
+  after S4b (§10.11).
+- **Q21 (D17). Iterate and Cycle are heap objects** sharing the memo state machine (§10.2).
+- **Q22 (D21). A1–A6 (§10.8) are the interface for Klara.** The CLJ-2924 claim was checked
+  against the Clojure history (commit `74db134e`, first in `clojure-1.12.4` and in every
+  1.13.0 alpha); jvm112 models Clojure 1.12.0, the version the harness and Ansatz pin, and
+  jvm113 models 1.13.0-alpha11.
+
+### 10.13 S4b as built
+
+Resources `ansatz/clj_core/{types,syntax,embed,eval,prims,prelude}.edn`, `ansatz.clj-core.{front,eval}`;
+the harness runner (`clj-hosts.cljcore-runner`: the heap after a run, for `decode`); probes
+`corpus/22-laziness.cljc`, now in `model-corpus.edn`. Where this differs from §10.1–§10.11 it
+refines them; the spec's rules hold as written otherwise.
+
+**Types (S4b.1).** `Tm` gains `lzy scons chunked rng rep forcing` as §10.2 has them, and one
+more value, **`red [x Tm]`, a `Reduced` box**: §10.2's table claims that `reduce` stops at a
+`reduced` item before demanding more (`:lzf/reduce-early`, M0 `:lazy/reduced`), which needs the
+box as a value (`reduced`, `reduced?`, `deref`, `ensure-reduced`, `unreduced`). `Kind` gains
+`cseq k` and `chunk` (§10.4) and **`svec`, a subvector**: §10.4's table makes `subvec`'s seq
+unchunked (`:chs/subvec`, and on cljs it is a `Cons` over a lazy seq), and a subvector is not
+`IDrop`, so the model must tell it from a vector; every other primitive sees it as a vector
+(`primStep` converts it, and `conj`, `assoc`, `pop`, `subvec` keep or make one). `LzSt`, `HObj`,
+`Heap.obj`, `Out.oalloc`/`Out.hw` and `Host.lz : LzProfile {vecChunkMin, conjSeqs}` are §10.2,
+§10.3 and §10.7's. `(range)` and `realized?` of a repeat follow the tower (cljs.core's
+definition, as other js differences do), so `LzProfile` has the two fields D18 names. The
+syntax operations (`subst lift isVal wsb isData erase stamp`) have the new arms, and their 15
+lemmas (now 48 minor premises each) are kernel-checked with their old proofs; `πM` answers none
+on every new value, `collM` maps `cseq`, `chunk` to seqs and `svec` to a vector, and the
+embedding round trips are unchanged.
+
+**Evaluator (S4b.2)** (`eval.edn`, section "S4b"). A primitive goes through `lazyStep` first:
+`seq first rest next` read a sequence through the heap (`hdSeq hdFirst hdRest hdNext`), whose
+answer `Hd` is a result, a demand (§10.3's move: write `realizing`, the redex becomes
+`(do (forcing id ran (f)) D)`), or a link (an Iterate or Cycle node's next, allocated once,
+then recorded by `linkNext`: two moves). Refinements:
+
+- **Unwrapping is iterative (forwarding).** A LazySeq whose thunk returned another LazySeq is
+  written `done` with that LazySeq (`forcingOut`), and `lzRes` follows such links when it reads
+  the seq; the inner one is demanded from the retried redex, not inside the outer frame. This is
+  what `LazySeq.unwrap` and cljs's `-seq` loop do (one after the other, on one stack frame), and
+  it keeps a long run of cells that a `filter` drops from nesting `forcing` frames (which
+  `*max-depth*` would cut). §10.3's `seqU` remains for a thunk result that is not a LazySeq. The
+  inner objects get `sure` false (the `u` flag of `lzRes`); `realized?` of the outer one follows
+  the links (`chainDone`): a link to an object still running or failed is no claim (JVM false,
+  its lock held; cljs true).
+- **Whole-sequence primitives.** `count`, `nth`, `=` and `vec` on a lazy sequence read its
+  realized spine (`spine`, `flat`); when a cell is not realized they step to the prelude's
+  walkers `count-walk`, `nth-walk`, `vec-walk`, `eq-walk` (loops over `seq`/`next`, as
+  `RT.countFrom`, `RT.nthFrom`, `LazilyPersistentVector` and `ASeq.equiv` walk), which demand the
+  cells in order; `set`, `list`, `hash-map` and `str` demand and retry. A retried primitive
+  re-reads its spine from the start, so a walker keeps a long sequence linear.
+- **`=`** with a lazy operand follows §10.2: both realized and finite, the table compares them;
+  otherwise `eq-walk` (lockstep, left first; a Counted pair short-cuts on counts; `nil` on the left
+  is false; a non-sequential operand is false after the JVM took a LazySeq's seq, at once on cljs).
+  A map or set holding a lazy seq is no claim.
+- **`apply`** follows §10.2's demand (required + 2 cells for a variadic fn, up to 22 for a
+  fixed one). With leading arguments the last one is passed as it is (`(apply f x args)`): the
+  JVM's `list*` does not take a LazySeq's seq and cljs's `bounded-count` does, so a lazy last
+  argument after leading ones is no claim unless the cells needed are realized.
+- **`str`** realizes its arguments in print order; on the JVM a LazySeq argument prints as its
+  hash, so the whole result is no claim there (the model has no "unknown value"): so are
+  `:lzd/str-forces-all` and `:lzd/hash-forces-all` (`hash` is not modelled), against §10.10.
+- `realized?`, `chunked-seq?`, `counted?`, the chunk primitives, `iterate`, `cycle`, `repeat`,
+  `range`, `drop`/`idropQ` (IDrop) and `asSeq` (a vector's items as an unchunked `KeySeq`/
+  `ArraySeq`: `keys`, `vals`, `sort`) are primitives; type tests read a collection's shape, so a
+  vector holding a lazy seq is still a vector.
+- `swap!`'s retry test counts cell writes (`cellWrites`); `quiet` passes object writes with
+  `sure` cleared; `lazyOf` (an unported producer's eager result) allocates a `done`, not-sure
+  LazySeq, and is unused: every lazy producer of the prelude is ported.
+
+**Prelude (S4b.3).** clojure.core 1.12.0's `concat map mapcat filter remove take take-while drop
+drop-last drop-while cycle repeat iterate repeatedly dorun doall nthnext nthrest partition
+partition-all partition-by take-nth interleave interpose distinct keep keep-indexed map-indexed
+reduce` (with `reduced`), ported verbatim but for their interop (D19: `chunk-map`,
+`chunk-filter`, … are the chunk-buffer loops; `(instance? IDrop c)` is `idropQ`); `partition`,
+`partition-all` and `nthrest` follow cljs.core 1.12.145 on the js profiles (no `doall`, `drop`
+for `nthrest`: they force differently). `lazy-seq` is the primitive `lazySeq` (front end), and
+`lazy-cat` its expansion; `for` and `doseq` are the front end's ports of the 1.12 macros
+(`expand-for`, `expand-doseq`: the chunk buffer is an accumulated vector). Transducer arities
+stay no claim (D20). `reduce` over an `iterate` or `cycle` walks the nodes (memoizing them),
+where the hosts' `IReduce` does not: the two agree for an `f` free of side effects, which §10.8
+A5 assumes.
+
+**Harness (S4b.4).** `run-probe` observes the probe's value with the prelude's `observe` (what
+`clj-hosts.norm` realizes, in its order: 1001 items of a seq, 1000 of them walked, every item of
+a vector, list, set and map), only when the value holds a lazy seq (`lazyIn`), so other probes
+neither move nor consult the oracle more; `decode` reads lazy sequences through the run's heap
+(`with-heap`), at most 1001 items. The model corpus gate runs `22-laziness` too, against the
+host claims of a full `bb hosts` + `bb classify` (`results/results.edn`).
+
+**Result.** `bb hosts` (all five hosts, twice; 3982 results per run, none incomplete) and `bb
+classify` put `22-laziness` into `results/results.edn`; no existing probe changed its claim.
+`22-laziness` is in `model-corpus.edn`, so the CI gate checks it. `bb cljcore` at the default
+budget, all five profiles, the whole corpus (`results/cljcore.md`): **0 model-bug, 0 unresolved
+on every profile.** Coverage of the whole corpus, S4 stage 2 → S4b (the denominator grows by
+`22-laziness`'s 144 probes): jvm112 84.0 % → 85.5 %, jvm113 83.6 % → 85.1 %, bb 83.6 % → 85.1 %,
+js 72.9 % → 74.7 %, nbb 72.6 % → 74.4 %. Per file on jvm112: 10-evaluation 86 → 89,
+16-review 11 → 12, 20-data-equality 41 → 45, 21-entries-seqs 108 → 109, 40-seqs-laziness
+8 → 32, 80-contract-model 1779 → 1796, the others unchanged; `22-laziness` 131 of 144 on the
+JVM profiles and bb, 129 on js and nbb. 28 hand probes outside `22-laziness` gained a claim
+(the `:lazy/*`, `:lazyex/*` and `:order/for-is-lazy` probes on every profile; the `:s4s/*`
+probes of lazy rests on js and nbb). Two lost one: `:lazy/partition` on js and nbb (cljs's
+`partition` is followed there, and the model does not reach a claim on that probe) and
+`:stack/nested-lazy` on bb (a resource limit, no claim by §S4 stage 2's rule).
+
+**Cost.** Cold JVM, -Xmx1g, same Ansatz root, main → S4b: CljCore install 86.9 s → 112.0 s
+(+29 %; the six resource files grow from 5,416 to 7,144 lines, +32 %, mostly `eval.edn`'s
+forcing machinery, so the cost per line is unchanged); Init load 5.3 s → 5.0 s; a jvm112
+session (the prelude) 254 ms → 454 ms. CI's `test-clj-core` stays silent past 10 min on a
+medium executor and has a 20 min no-output limit now.
+
+### 10.14 Evaluation cost: an indexed world and heap
+
+With S4b the model corpus gate went from ~100 s per profile (S4 stage 2) to 430–780 s on CI.
+Measured on jvm112 at the gate's budget (4M moves per form), with per-probe timings and JFR
+sampling, three costs that grow with the session, none of them the laziness rules:
+
+- **Decoding a probe read the whole session heap.** The runner reads a result through the heap
+  (`with-heap`), which built a map of every object in the session's heap log for each outcome
+  and each run of the oracle search. A session's heap holds every earlier probe's objects
+  (~600k log entries after `:inf/count-take-range`), so every later probe paid ~80 ms: 280 s of a
+  634 s run. `decode` now reads an object through `CljCore.objGet` when it meets one.
+- **A var reference scanned the world.** `lookup` walked the world's list comparing names unit by
+  unit; every library name shares the 13 units `clojure.core/`, and S4b's prelude (the lazy
+  producers with their chunked branches) makes many references per item: `nameEq` was 31 % of the
+  samples over the corpus's first ~800 probes, 46 % of `(count (take 4000 (range)))` alone. The world is a trie over the
+  name's units now (`trieGet`/`trieSet`, keyed by `0 :: g` so that every name has a node), and a
+  reference costs the length of its name.
+- **The heap was a log.** `objGet`/`heapGet` scanned to an id's first entry and `cellWrites`
+  (`swap!`'s retry test) counted every cell entry of the session. The heap is a binary trie over
+  the id now (`HMap`: id 0 at the root, an odd n at (n - 1)/2 on the left, an even n at (n - 2)/2
+  on the right) of slots {cell, object}, with the count of cell writes beside it; reaching an
+  object costs the log of its id, as a host's reference costs nothing.
+
+Both are finite maps with the reads of the old definitions: `lookup`, `intern`, `publish` and
+`markDyn` answer as on the list (its names are unique: `intern` adds an absent name, `publish`
+and `markDyn` replace in place), and `heapGet`, `objGet`, `cellWrites` as on the log (a slot
+keeps an id's cell and its object apart, as the log's two kinds of entries did). The definitions
+are kernel-checked (structural recursion; `hmPath` takes the id as fuel, which bounds the path);
+`clj-core-world-and-heap-are-the-list-semantics` checks them against the old definitions,
+transcribed, on random sequences of operations. On the five profiles at the gate's budget every
+probe gives the same claim, detail (the oracle search included), verdict and cause as before
+(20,110 outcomes compared); the install costs the same (117 s).
+
+| gate, 4M moves | jvm112 | jvm113 | bb | js | nbb |
+|---|---|---|---|---|---|
+| CI before (main, #521's jobs) | 639 s | 617 s | 718 s | 560 s | 504 s |
+| local before (one JVM, five profiles) | 502 s | 547 s | 537 s | 297 s | 286 s |
+| local after (the same, started alongside) | 133 s | 111 s | 97 s | 89 s | 103 s |
+| CI after (this change's jobs) | 132 s | 142 s | 140 s | 128 s | 121 s |
+
+What remains is the model's design, not the session: every move re-traverses the term from the
+root (§3.5), collection values included (a chunk's 32 items at each move), which is about half of
+a move now; every call between compiled CljCore functions goes through the metadata wrapper that
+Ansatz attaches to a compiled function (`tag-kernel-name`'s `vary-meta`, so `RestFn.applyTo`),
+about a fifth of a move (measured by unwrapping the kernel's vars); and the probes that exhaust
+the budget (`:inf/count-take-range` needs ~5M moves, `:eval/loop-recur-million`, the deep
+recursions) cost the budget.
+
+---
+
+## 11. No-claim causes and the fragment boundary
+
+**Status: built** (D23–D26). This section makes the residual exact: every probe the model makes no
+claim on now says which rule declined, and the forms that are not CljCore programs are told apart
+from the programs the model declines on. The semantics is unchanged: a cause is metadata.
+
+### 11.1 Causes (D23)
+
+**Representation.** `CljCore.Why` (`types.edn`, append only) is the rule that declined:
+
+- `PrimRes.noClaim`, `Out.noClaim` and `Result.noClaim` carry one (`noClaim [w Why]`);
+- every rule that declines names its own: `quiet` turns a throw, state change or read into
+  `quiet`, a demand on a `realizing` or `failed` object is `lzReentrant`/`lzFailed` (`stateH`),
+  and so on through the evaluator (`eval.edn`);
+- the primitive tables name the specific rules (`inexact`, `ratio`, `jsNum`, `hashOrder`,
+  `seqClass`, `unicode`, …) and otherwise `domain`, which the profiles' wrapper `withOp`
+  (`prims.edn`) turns into `prim op`, the primitive that declined;
+- the prelude names its causes, `(prim* :noClaim :cause)`, a key the front end checks against
+  the registry at translation (`tr-prim*`); `settle` gives `emit` the cause `output` (D8) and a
+  free variable `wrong`.
+
+No rule reads a cause: `frame`, `quietOut`, `primOut` and `settle` pass it unchanged, `quiet`
+keeps an inner no claim's own cause, and erasing every cause gives the S4b evaluator. `run_mono`
+and `allowed_of_run` keep their proofs.
+
+**The front end and the runner.** `no-claim!` and `outside!` (`front.clj`) take a cause; the
+runner adds its own (the budget, the depth bound 1500, the observation's limit, a reader probe).
+The comparison (`clj-hosts.verdict/cause`) attributes the two verdict-level no claims: a host
+run that hit a resource limit (D14) and a static rejection on an SCI host (D11).
+
+**The registry.** `ansatz.clj-core.causes/registry` (EPL module, pure data) maps each cause to its
+class (`:outside` or `:no-claim`), the decision or section that states the rule, and a short text;
+`:prim/OP` entries are generated. `why-ctors` is `CljCore.Why`'s constructor order, checked against
+the env by the module test.
+
+**The gate.** `clj-core-model-corpus-gate` fails on an outside or no-claim verdict whose cause is
+not in the registry (or the comparison's two), on every profile; `bb cljcore-compare` exits 1 on
+one too and writes the cause ledger (§11.4) into `results/cljcore.md`.
+
+### 11.2 The fragment boundary (D24)
+
+A form is **outside CljCore** when the front end (or the runner) decides statically that it is
+not a CljCore program. That is a verdict of its own, `outside`, distinct from a no claim on a
+program in the fragment:
+
+| Outside | Cause |
+|---|---|
+| reader probes, and syntax-quote as the 1.12 reader expanded it for another host | `:outside/reader`, `:outside/reader-host` |
+| primitive type hints, `^:const`, computed metadata (D12) | `:outside/prim-hint`, `:outside/const`, `:outside/computed-meta` |
+| Ratio, BigInt and BigDecimal constants, and other host objects as constants | `:outside/ratio`, `:outside/bigint`, `:outside/bigdec`, `:outside/constant` |
+| interop: methods, fields, classes, static members, `new`, `.`, `set!` of a field, the special forms of §1.2's list | `:outside/interop` |
+| records, types, protocols, `reify` (D9) | `:outside/record` |
+| namespaces and loading (`ns`, `require`, `import`, …) | `:outside/namespace` |
+| `defmacro`; a macro outside clojure.core | `:outside/macro-def`, `:outside/foreign-macro` |
+| redefining a clojure.core var (`def`, `set!`, `binding`, `with-redefs`, `alter-var-root`) | `:outside/library-redef` |
+
+Everything else the front end declines stays a no claim with its cause: a library function or
+macro the prelude does not model (`:lib/*`), a number the js tower has no value for
+(`:tower/*`), a name an outside form may have defined (`:front/shadowed`), and so on. A BigInt
+constant is now outside also when it is beyond the long range (S1b's `big` atom stays for the
+embedding; the model has no BigInt arithmetic, §1.3).
+
+### 11.3 Hash and the library additions (D25, D26)
+
+**Hash (D25).** Hash values are unspecified and not formalized. `hash`, `hash-ordered-coll`,
+`hash-unordered-coll`, `mix-collection-hash` and `hash-combine` are no claim with the cause
+`:hash/value`; results that depend on hash order are the oracle's (D13) or `:hash/order`.
+Law-level claims (equal values have equal hashes) are possible later, without values.
+
+**Library additions (D26)**, in the EPL module, ported from clojure.core 1.12.0 where Clojure
+defines them in Clojure:
+
+- `float?`, `double?`: a double on the JVM profiles (a Ratio or BigDecimal is no value of the
+  model); cljs.core's `number?` on the js profiles.
+- **Transients**, copy on write: a transient is a heap object (`HObj.trans`, referenced by
+  `cell id`) holding its contents. `conj!`, `assoc!`, `dissoc!`, `disj!` and `pop!` compute the new
+  contents with the persistent operation, write the transient stale and return a new live one;
+  `persistent!` writes it persisted. After `persistent!` every operation throws
+  `IllegalAccessError` (`ErrKind.illegalAccess`, an `Error`: `(catch Exception …)` does not catch
+  it). A stale transient is no claim (`:transient/stale`): the hosts change it in place or not, by
+  implementation (a vector's `conj!` returns itself, a map's `assoc!` past 8 entries a new one), so
+  bashing a transient in place is outside the claim; so is `identical?` on one. A transient's
+  allocation or write under `quiet*` is an effect (no claim).
+- **Multimethods**: `defmulti` and `defmethod` are the front end's expansions of clojure.core's
+  macros (`expand-defmulti`, `expand-defmethod`) over the prelude's `multi-new`, `multi-add`,
+  `multi-dispatch`; `methods` and `get-method` too. A multimethod is a closure; `multi-tables`
+  (an atom of the prelude) holds, per multimethod and found by identity, its dispatch function,
+  default dispatch value and methods (an atom of `[dispatch-value fn]` pairs, found by `=`: the
+  host tables do not take closures as map keys, nor as values under a key they cannot compare on
+  terms). Dispatch is by `=`; `isa?` differs from `=` only through a hierarchy, and only a
+  namespace-qualified keyword or symbol (or a vector holding one) can be derived, so such a
+  dispatch value without a method of its own is no claim (`:multi/hierarchy`), as are
+  `:hierarchy`, `derive` and `prefer-method`. A repeated `defmulti` keeps the multimethod (the
+  JVM's `MultiFn` root test; cljs's `defonce`), and its value is nil. A MultiFn is no `fn?` on
+  any host (the prelude's `fn?` says false for one) and prints as an object: a multimethod in a
+  probe's value is no claim (`:multi/fn-class`). This revises
+  D9 for multimethods; protocols, records and types stay outside (D24).
+- **A5 as a rule.** `reduce` over an Iterate node walks it under `quiet*`: the hosts' `IReduce`
+  calls the generator again where the model reads memoized nodes, which agree only when nothing
+  observes the calls (§10.8 A5); an effect there is now no claim (`:quiet/effect`), not a claim
+  that rests on the assumption.
+
+**Not added, and why.** Two of the requested additions are not cheap in this representation:
+
+- **Metadata** (`meta`, `with-meta`, `vary-meta`) needs a value field on collections, symbols and
+  closures: a new `Tm` constructor (or a field on `coll`/`hmap`), which every primitive and both
+  host tables must see through and decide to keep or drop (conj/assoc/empty keep it, seq/map/vec
+  drop it), plus the reader's own metadata on quoted lists and literals (the front end ignores
+  constant metadata today, so `meta` of a literal would be wrong), the embedding's lemmas and the
+  syntax operations' 15 lemmas. That is a step of its own.
+- **Sorted collections** need an order that is neither insertion nor hash: an `Ord` or `Kind`
+  constructor. Most primitives match `Kind` with a default arm that treats an unknown kind as a
+  sequence (`conjKind`, `tailKind`, `seqItems`, …), so a sorted set would be misread silently
+  (wrong claims) unless every arm is audited; lookups must also compare keys with `compare` (a
+  JVM sorted map throws on an incomparable key that `=` simply misses). Both stay
+  `:lib/unmodelled`.
+
+### 11.4 Result
+
+`bb hosts` (all five hosts, twice; 4023 results per run, none incomplete; no existing probe changed
+its claim) and `bb classify` put `corpus/23-library.cljc` (41 probes: 22 transients, 16
+multimethods, 3 `float?`) into `results/results.edn`; it is in `model-corpus.edn`. The model
+profiles at the default budget on the whole model corpus (`results/cljcore.md`): **0 model-bug,
+0 unresolved, 0 unattributed no claims on every profile.**
+
+| profile | probes | agree before → after | coverage | no claim before → after | outside | coverage in the fragment |
+|---|---|---|---|---|---|---|
+| jvm112 | 3981 → 4022 | 3404 → 3439 | 85.5 % → 85.5 % | 576 → 532 | 50 | 86.6 % |
+| jvm113 | 3981 → 4022 | 3387 → 3422 | 85.1 % → 85.1 % | 593 → 540 | 59 | 86.4 % |
+| bb | 3981 → 4022 | 3387 → 3422 | 85.1 % → 85.1 % | 593 → 540 | 59 | 86.4 % |
+| js | 3981 → 4022 | 2972 → 3003 | 74.7 % → 74.7 % | 1009 → 965 | 54 | 75.7 % |
+| nbb | 3981 → 4022 | 2962 → 2993 | 74.4 % → 74.4 % | 1019 → 975 | 54 | 75.4 % |
+
+"Before" is main's `results/cljcore.md` (S4b), where every outside form was a no claim; "in the
+fragment" is agree / (probes − outside). No agreement was lost. The additions gained 5 existing
+probes (`:multi/dispatch`, `:multi/no-method`, `:multi/methods-count`, `:state/transient`,
+`:state/transient-after-persistent`) and 30 of `23-library`'s 41 on the JVM profiles (26 on js
+and nbb); the rest of `23-library` is no claim by design (stale transients, hierarchies, a
+MultiFn as a value, a double on the js tower). 98 probe×profile no claims became outside.
+
+Per corpus file, after (before) — coverage, no claim, outside:
+
+| file | probes | jvm112 | jvm113 | bb | js | nbb |
+|---|---|---|---|---|---|---|
+| 10-evaluation.cljc | 105 | 84.8% (84.8), nc 13 (16), out 3 | 83.8% (83.8), nc 13 (17), out 4 | 80.0% (80.0), nc 17 (21), out 4 | 78.1% (78.1), nc 20 (23), out 3 | 77.1% (77.1), nc 21 (24), out 3 |
+| 15-evaluator.cljc | 61 | 100.0% (100.0), nc 0 (0), out 0 | 100.0% (100.0), nc 0 (0), out 0 | 95.1% (95.1), nc 3 (3), out 0 | 78.7% (78.7), nc 13 (13), out 0 | 82.0% (82.0), nc 11 (11), out 0 |
+| 16-review.cljc | 33 | 36.4% (36.4), nc 11 (21), out 10 | 36.4% (36.4), nc 11 (21), out 10 | 36.4% (36.4), nc 11 (21), out 10 | 42.4% (42.4), nc 12 (19), out 7 | 42.4% (42.4), nc 12 (19), out 7 |
+| 20-data-equality.cljc | 110 | 40.9% (40.9), nc 57 (65), out 8 | 40.9% (40.9), nc 57 (65), out 8 | 40.9% (40.9), nc 57 (65), out 8 | 33.6% (33.6), nc 65 (73), out 8 | 33.6% (33.6), nc 65 (73), out 8 |
+| 21-entries-seqs.cljc | 112 | 97.3% (97.3), nc 3 (3), out 0 | 97.3% (97.3), nc 3 (3), out 0 | 97.3% (97.3), nc 3 (3), out 0 | 93.8% (93.8), nc 7 (7), out 0 | 93.8% (93.8), nc 7 (7), out 0 |
+| 22-laziness.cljc | 144 | 91.0% (91.0), nc 12 (12), out 0 | 91.0% (91.0), nc 12 (12), out 0 | 91.0% (91.0), nc 12 (12), out 0 | 89.6% (89.6), nc 15 (15), out 0 | 89.6% (89.6), nc 15 (15), out 0 |
+| 23-library.cljc | 41 | 73.2% (—), nc 11 (—), out 0 | 73.2% (—), nc 11 (—), out 0 | 73.2% (—), nc 11 (—), out 0 | 63.4% (—), nc 15 (—), out 0 | 63.4% (—), nc 15 (—), out 0 |
+| 30-numbers.cljc | 97 | 25.8% (25.8), nc 50 (72), out 22 | 25.8% (25.8), nc 50 (72), out 22 | 25.8% (25.8), nc 50 (72), out 22 | 8.2% (8.2), nc 67 (89), out 22 | 8.2% (8.2), nc 67 (89), out 22 |
+| 40-seqs-laziness.cljc | 41 | 78.0% (78.0), nc 9 (9), out 0 | 78.0% (78.0), nc 9 (9), out 0 | 78.0% (78.0), nc 9 (9), out 0 | 73.2% (73.2), nc 11 (11), out 0 | 73.2% (73.2), nc 11 (11), out 0 |
+| 50-dispatch-state-errors.cljc | 75 | 44.0% (37.3), nc 38 (47), out 4 | 40.0% (33.3), nc 41 (50), out 4 | 42.7% (36.0), nc 39 (48), out 4 | 33.3% (26.7), nc 46 (55), out 4 | 28.0% (21.3), nc 50 (59), out 4 |
+| 60-strings-names.cljc | 57 | 45.6% (45.6), nc 30 (31), out 1 | 45.6% (45.6), nc 30 (31), out 1 | 45.6% (45.6), nc 30 (31), out 1 | 28.1% (28.1), nc 40 (41), out 1 | 28.1% (28.1), nc 40 (41), out 1 |
+| 80-contract-model.cljc | 2033 | 88.3% (88.3), nc 237 (237), out 0 | 87.9% (87.9), nc 242 (245), out 3 | 88.2% (88.2), nc 237 (240), out 3 | 73.0% (73.0), nc 545 (548), out 3 | 72.7% (72.7), nc 552 (555), out 3 |
+| 81-contract-dsl.cljc | 1033 | 95.1% (95.1), nc 51 (51), out 0 | 94.6% (94.6), nc 51 (56), out 5 | 94.6% (94.6), nc 51 (56), out 5 | 91.1% (91.1), nc 87 (92), out 5 | 91.1% (91.1), nc 87 (92), out 5 |
+| 90-followups.cljc | 80 | 85.0% (85.0), nc 10 (12), out 2 | 85.0% (85.0), nc 10 (12), out 2 | 85.0% (85.0), nc 10 (12), out 2 | 71.3% (71.3), nc 22 (23), out 1 | 71.3% (71.3), nc 22 (23), out 1 |
+
+**The cause ledger** (counts per profile jvm112 / jvm113 / bb / js / nbb; the full list, one row
+per cause with its decision, is `results/cljcore.md`, "No-claim causes"):
+
+| class | causes | jvm112 | jvm113 | bb | js | nbb | the main rules |
+|---|---|---|---|---|---|---|---|
+| outside | `outside/*` | 50 | 59 | 59 | 54 | 54 | reader probes 12, BigInt 9, reader-host 0/10, primitive hints 7/4, Ratio 5, records 5, interop 4/1, BigDecimal 3, computed metadata 3 (D12, D24) |
+| no claim | `prim/*` | 289 | 300 | 289 | 277 | 286 | a primitive table on arguments outside its domain (mostly the hosts' errors on ill-typed operands: `seq` 34/70, `assoc` 29/20, `add` 20; §1.4) |
+| no claim | `tower/*` | 0 | 0 | 0 | 414 | 414 | a long beyond 2^53 or a double on the js tower (§1.3) |
+| no claim | `lib/*` | 119 | 119 | 119 | 116 | 111 | not in the prelude 63, inline arities 24/17, transducers 12/11 (D20), `keys` of a non-map 5, macros 5 |
+| no claim | `num/*` | 59 | 59 | 59 | 4 | 4 | a double or BigInt operand 52 (D3), a Ratio result 4, int range 3 |
+| no claim | `js/*` | 0 | 0 | 0 | 82 | 84 | JS errors 50/54, js numbers (unsafe, -0) 24, arity padding 6 |
+| no claim | `hash/*` | 22 | 19 | 22 | 22 | 22 | hash values 17 (D25), hash order 5/2 |
+| no claim | `front/*`, `clj-core/*` | 14 | 14 | 14 | 18 | 16 | names an outside form may define 7, keyword-argument destructuring 6 |
+| no claim | `lazy/*` | 8 | 8 | 8 | 6 | 6 | a failed object re-demanded 4, re-entrance 1, unsure `realized?` 1 (D17), JVM `str` of a LazySeq 2 |
+| no claim | `static/*`, `sci/*` | 0 | 0 | 8 | 4 | 9 | a static rejection on an SCI host 7/4 (D11), cljs warns 4 |
+| no claim | the rest | 21 | 21 | 21 | 22 | 23 | transients 4, `str/unicode` 4, state 4/1, output 3 (D8), multimethods 2, identity 1/4, the depth bound 2 (D14), seq classes 1/2 |
+
+**Cost.** Cold JVM, -Xmx1g, same Ansatz root, main → this step, two runs each, alternated on a
+shared machine (load about 9 on 8 cores): CljCore install 97.2 s / 94.0 s → 95.9 s / 84.9 s, so
+no cost measurable above the noise (the six resource files grow from 7,144 to 7,429 lines, +4 %,
+mostly the causes on the no-claim sites and the transient primitives); Init load 4.8 s / 4.0 s →
+3.7 s / 5.3 s; a jvm112 session (the prelude) 217 ms / 475 ms → 403 ms / 269 ms. The S4b figure
+of 112 s was taken under other load; these runs are the comparison.

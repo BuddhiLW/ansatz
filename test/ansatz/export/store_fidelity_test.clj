@@ -16,7 +16,7 @@
             [ansatz.import :as imp]
             [ansatz.proof-cache :as proof-cache]
             [ansatz.tactic.instance])
-  (:import [ansatz.kernel Name Level Expr ExprStore LeanExprKey TypeChecker]
+  (:import [ansatz.kernel Name Level Expr ExprStore LeanExprKey Reducer TypeChecker]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.util ArrayList]))
@@ -169,8 +169,12 @@
             f (io/file (:path sm) "verify-lib.edn")
             cp (clojure.edn/read-string (slurp f))]
         (is (= TypeChecker/ADMISSION_RULES (:admission-rules cp)))
+        (is (= Reducer/NAT_MAX_BYTES (:nat-max-bytes cp)))
         (is (= 1 (:errors r)))
         (spit f (pr-str (assoc cp :admission-rules "older-rules")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be resumed"
+                              (storage/verify-corpus! sm "lib" :workers 1)))
+        (spit f (pr-str (update cp :nat-max-bytes bit-xor 1)))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be resumed"
                               (storage/verify-corpus! sm "lib" :workers 1)))
         (is (= 1 (:errors (storage/verify-corpus! sm "lib" :workers 1 :resume? false))))))))
@@ -293,6 +297,13 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"JSON boolean"
                           (parser/parse-ndjson-string
                            (clojure.string/replace ndjson "\"nondep\":true" "\"nondep\":\"false\""))))))
+
+(deftest mdata-final-scalar
+  (doseq [literal ["true" "false" "-12" "null"]]
+    (let [data (str "{\"a\":[1,2],\"b\":" literal "}")
+          text (clojure.string/replace ndjson "{\"key\":\"Lean.DataValue.ofBool true\"}" data)
+          ci (some #(when (= (n "M") (.name %)) %) (:decls (parser/parse-ndjson-string text)))]
+      (is (= [["a" "[1,2]"] ["b" literal]] (.o0 ^Expr (.getValue ci)))))))
 
 (deftest mdata-keeps-the-exported-member-order
   (let [keys (mapv #(str "k" %) [9 3 7 1 8 2 6 4 5])

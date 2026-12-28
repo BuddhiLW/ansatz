@@ -8,6 +8,8 @@
             [ansatz.clj-model :as m]
             [ansatz.clj-model.translate :as tr]
             [ansatz.clj-model.boundary :as b]
+            [ansatz.clj-model.proof :as proof]
+            [ansatz.clj-model.recursion :as rec]
             [ansatz.surface.data :as data]
             [clojure.set]))
 
@@ -15,6 +17,9 @@
 (a/defmodel sum-loop [xs]
   (loop [s (seq xs) acc 0]
     (if s (recur (next s) (+ acc (first s))) acc)))
+
+(a/defmodel walk-acc [xs acc] (if (seq xs) (walk-acc (next xs) acc) acc))
+(a/defmodel tot [xs acc] (if (seq xs) (tot (next xs) (+ acc (first xs))) acc))
 
 ;; self-recursion over nested maps and vectors (an EDN tree)
 (a/defmodel leaf-sum [t]
@@ -27,6 +32,10 @@
 (declare od?)
 (a/defmodel ev? [n] (if (zero? n) true (od? (dec n))))
 (a/defmodel od? [n] (if (zero? n) false (ev? (dec n))))
+
+(a/defmodel clamp-arity
+  ([x] (clamp-arity x 0 10))
+  ([x lo hi] (cond (< x lo) lo (> x hi) hi :else x)))
 
 ;; multi-arity, calling its own other arity
 (a/defmodel cnt
@@ -68,9 +77,16 @@
   (a/foreign ^:model sqd-fueled [x :- Int] Value sq-down-fueled)
   (a/foreign ^:model capped [xs :- (List Int)] Nat
              (fn [xs] (loop ^{:fuel 3} [s (seq xs) n 0] (if s (recur (next s) (inc n)) n))))
+  (a/foreign ^:model walk-entry [xs :- (List Int) acc :- Int] Int walk-acc)
+  (a/foreign ^:model rec-total [xs :- (List Int) acc :- Int] Int tot)
   (a/foreign ^:model sum-of [xs :- (List Int)] Int sum-loop)
   (a/foreign ^:model leaves [t :- Value] Int leaf-sum)
   (a/foreign ^:model even-nat [n :- Nat] Bool ev?)
+  (a/foreign ^:model budget-entry [n :- Int] Bool
+             (fn f ([ignored] (f -3 true))
+               ([x y] (if (neg? x) (recur (* x x) y) (if (zero? x) y (recur (dec x) y))))))
+  (a/foreign ^:model clamp-direct [x :- Int] Int clamp-arity)
+  (a/foreign ^:model clamp-via-var [x :- Int] Int (fn [x] (clamp-arity x)))
   (a/foreign ^:model count-of [xs :- (List Int)] Nat cnt)
   (a/foreign ^:model quad-of [x :- Int] Int quad)
   (a/foreign ^:model width-of [m :- Value] Int widths)
@@ -113,6 +129,41 @@
     (is (proves? '(= Bool (even-nat 7) false) '[(rfl)]))
     (is (faithful? 'even-nat))))
 
+(deftest acyclic-arity-delegation
+  (testing "a call into a cycle retains the original caller's fuel, even for dropped arguments"
+    (is (true? (some-> ((:model-fn (b/info 'budget-entry)) (m/edn->cljv 100))
+                       m/opt-value :some m/cljv->edn))))
+  (doseq [n '[clamp-direct clamp-via-var]]
+    (binding [a/*verbose* false] (b/prove-conforms! n []))
+    (is (= :proved (b/status n)))
+    (is (faithful? n)))
+  (let [model (fn [form n]
+                (:body (tr/translate form 'ansatz.clj-model-rec-test nil {:arity n})))
+        fix? (fn [body] (some #(and (symbol? %) (re-matches #"CljM.fix[0-9]+" (str %)))
+                              (tree-seq coll? seq body)))]
+    (testing "fixed arities win over variadic; higher-order calls dispatch after expansion"
+      (is (not (fix? (model '(fn f ([x] (f x x)) ([x y] y) ([x y & more] (f x))) 1))))
+      (is (not (fix? (model '(fn f ([x] (map f x x)) ([x y] x)) 1))))
+      (is (not (fix? (model '(fn f ([x] (-> x (f 1))) ([x y] y)) 1)))))
+    (testing "a real cross-arity cycle stays recursive, unrelated entries stay direct"
+      (let [form '(fn f ([x] (f x 0)) ([x y] (f y)) ([x y z] z))]
+        (is (fix? (model form 1)))
+        (is (not (fix? (model form 3))))))
+    (testing "explicit fuel still bounds delegation and is read only at the chosen entry"
+      (is (fix? (model '(fn ^{:fuel 1} f ([x] (f x 0)) ([x y] y)) 1)))
+      (is (fix? (model '(fn ^{:fuel x} f ([x] (if (zero? x) x (recur (dec x)))) ([z y] y)) 1))))
+    (testing "splitting preserves the original literal contribution to fuel"
+      (is (some #{100} (tree-seq coll? seq (model '(fn f ([x] (recur x)) ([x y] 100)) 1)))))
+    (testing "two calls to the preceding local function share its translated body"
+      (let [g #(symbol (str "g" %))
+            size (fn [n]
+                   (let [defs (into '[(g0 [x] x)]
+                                    (for [i (range 1 (inc n)) :let [call (list (g (dec i)) 'x)]]
+                                      (list (g i) '[x] (list 'if 'x call call))))
+                         form (list 'fn '[x] (list 'letfn defs (list (g n) 'x)))]
+                     (count (tree-seq coll? seq (model form 1)))))]
+        (is (< (size 12) (* 4 (size 6))))))))
+
 (deftest multi-arity
   (is (= 3 (count-of [5 6 7])))
   (is (proves? '(= Nat (count-of (List.cons 5 (List.cons 6 List.nil))) 2) '[(rfl)]))
@@ -153,6 +204,42 @@
     (binding [a/*verbose* false] (a/conforms quad-of))
     (is (= :proved (b/status 'quad-of)))))
 
+(defn- prove-recursive [f base params prop & branches]
+  ;; Unfold only the wrapper so the proof goes through the recursive group even
+  ;; when simp could evaluate the entire call on nil at the entry.
+  (let [{:keys [model-name codecs ret-codec]} (b/info f)
+        unfold (proof/model-unfold (str f))]
+    (binding [a/*verbose* false]
+      (proof/prepare! model-name codecs ret-codec)
+      (proof/with-deep-stack
+        #(let [compute (into [(list 'unfold (first unfold))] branches)
+               script (rec/recursive-script params prop compute unfold base)]
+           (a/prove-theorem (symbol base) params prop script)
+           (ansatz.kernel.env/lookup (a/env) (ansatz.kernel.name/from-string (str base ".rec0"))))))))
+
+(deftest recursive-result-locals
+  (testing "the list varies while the accumulator stays fixed across recursive calls"
+    (is (some? (prove-recursive 'walk-entry "walkAccumulator" '[xs :- (List Int) acc :- Int]
+                                '(= (Option CljM.V)
+                                    (walk-entry.clj (CljM.enc_List_Int xs) (CljM.V.vlong acc))
+                                    (Option.some (CljM.V.vlong acc)))))))
+  (let [prove (partial prove-recursive 'rec-total)
+        result '(= (Option CljM.V) (rec-total.clj CljM.V.vnil (CljM.encInt acc))
+                   (Option.some (CljM.encInt acc)))]
+    (testing "the accumulator is fixed in both the argument template and the result"
+      (is (some? (prove "totAccumulator" '[acc :- Int] result))))
+    (testing "equal conclusions with opposite branch hypotheses use their own theorems"
+      (is (some? (prove "totSplit" '[acc :- Int] result '(by_cases h :- (≤ acc 10))))))
+    (testing "a local used only in the result survives a new proof state"
+      (is (some? (prove "totContext" '[a :- Int]
+                        '(= (Option CljM.V)
+                            (Option.bind (rec-total.clj CljM.V.vnil CljM.V.vnil)
+                                         (fn [x :- CljM.V] (Option.some (CljM.encInt a))))
+                            (Option.some (CljM.encInt a)))))))
+    (testing "the step can use a hypothesis on a fixed local after an unrelated binder"
+      (is (some? (prove "totBound" '[unused :- Int acc :- Int h :- (≤ acc 10)]
+                        (list 'And result '(≤ acc 10))))))))
+
 (deftest recursive-conformance
   (testing "recursion that conforms is proved by the default script (ansatz.clj-model.recursion)"
     (doseq [f '[has-zero-of ev-len-of last-of all-pos-of]]
@@ -177,3 +264,8 @@
     (is (= reason (:reason (try (tr/translate form 'ansatz.clj-model-rec-test nil) nil
                                 (catch clojure.lang.ExceptionInfo ex (ex-data ex)))))
         (pr-str form))))
+
+(deftest literal-fuel-does-not-drive-symbolic-reduction
+  (is (= '(+ (+ 7 (CljM.weight x)) 1) (tr/default-fuel '[x x] 7)))
+  (is (= '(+ (+ (CljM.weight x) (CljM.weight y)) 1) (tr/default-fuel '[x y] 0)))
+  (is (= '(+ 7 1) (tr/default-fuel [] 7))))

@@ -196,7 +196,9 @@ Single-threaded REPL use is safe. Fix: use `swap!` with
 - **Run full test suite** (`clj -M:test -e :wip`) after every change.
   All non-WIP tests must pass. CI runs the suite as four disjoint namespace groups
   (`bin/run-unittests 0` … `3`) plus `bin/run-unittests contracts`; a single namespace runs
-  with `clj -M:test -n <ns>`.
+  with `clj -M:test -n <ns>`. A namespace's group is stable (`bin/test-groups.json`, else the
+  hash of its name), so a new test namespace is fine — no need to fold tests into an existing
+  one. Each CI group log has a `NS-STATS` line per namespace (time, heap, live declarations).
 - **Use `*simp-trace*`** for debugging simp rewrite issues. Bind to an atom
   to collect trace entries showing where corruption or unexpected rewrites occur.
 - **Test isolation**: Tests use `:once` fixture with shared env. Definitions
@@ -222,4 +224,4 @@ interpret absent tags as legacy encoding 1, and generate queries using the actua
 artifact's encoding. This applies to recall, simp, catalogue datoms and catalogue
 secondary roots. Never decode a key-entry envelope as a row sequence or strip its
 version before rebuilding an index. Instance registry keys have their separate
-`:dt-version` reader/recompute policy. See README's persisted-key inventory.
+`:dt-version` reader/recompute policy. See the persisted-key inventory in doc/development.md.

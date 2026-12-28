@@ -93,7 +93,7 @@
 
 (def ^:private seq-forms
   [(defm 'CljM.entriesC '[[e CljM.V]] 'CljM.V
-     (vm 'e 'CljM.V vnil* {'ventry [['k 'w 'r] (vcons* (c 'vvec (vcons* 'k (vcons* 'w vnil*))) '(CljM.entriesC r))]}))
+     (vm 'e 'CljM.V vnil* {'ventry [['k 'w 'r] (vcons* (c 'vment 'k 'w) '(CljM.entriesC r))]}))
    (defm 'CljM.keysC '[[e CljM.V]] 'CljM.V (vm 'e 'CljM.V vnil* {'ventry [['k 'w 'r] (vcons* 'k '(CljM.keysC r))]}))
    (defm 'CljM.valsC '[[e CljM.V]] 'CljM.V (vm 'e 'CljM.V vnil* {'ventry [['k 'w 'r] (vcons* 'w '(CljM.valsC r))]}))
    ;; the elements of a seqable value, in its iteration order where known; none if not seqable
@@ -172,7 +172,10 @@
                   (vm 'v OV (someV (c 'vlseq true '(CljM.tl it))) {'vlist [['x] (someV (c 'vlist '(CljM.tl it)))]}))))
    (defm 'CljM.second '[[v CljM.V]] OV (bindV '(CljM.oelems v) ['it] (someV '(CljM.hd (CljM.tl it)))))
    (defm 'CljM.last '[[v CljM.V]] OV (bindV '(CljM.oelems v) ['it] (someV '(CljM.lastC it))))
-   (defm 'CljM.emptyQ '[[v CljM.V]] OV (bindV '(CljM.elems v) ['it] (boolV '(CljM.isNil it))))
+   (defm 'CljM.emptyQ '[[v CljM.V]] OV
+     ;; Emptiness agrees across UTF-16 and Lean strings even when their lengths differ.
+     (vm 'v OV (bindV '(CljM.elems v) ['it] (boolV '(CljM.isNil it)))
+         {'vstr [['s] (boolV '(== s ""))]}))
    ;; nth: an index is read as an int (no claim outside int range or for a double); maps and
    ;; sets throw; nil gives nil (or the default)
    (defm 'CljM.nthAt ['[it CljM.V] '[k CljM.V] ['d OV]] OV
@@ -194,13 +197,6 @@
    (defm 'CljM.vec '[[v CljM.V]] OV (bindV '(CljM.oelems v) ['it] (someV (c 'vvec 'it))))
    (defm 'CljM.set '[[v CljM.V]] OV (bindV '(CljM.elems v) ['it] (bindV '(CljM.dedupO (CljM.ord v) it) ['r] (someV (c 'vset 'r)))))
    (defm 'CljM.reverse '[[v CljM.V]] OV (bindV '(CljM.oelems v) ['it] (someV (c 'vlist '(CljM.revC it CljM.V.vnil)))))
-   ;; keys/vals of any empty seqable are nil; of a non-empty non-map they throw
-   (defm 'CljM.keys '[[m CljM.V]] OV
-     (vm 'm OV (bindV '(CljM.elems m) ['it] (list 'if '(CljM.isNil it) (someV vnil*) noneV))
-         {'vmap [['e] (list 'if '(CljM.isNil e) (someV vnil*) (someV '(CljM.mkSeq (<= (CljM.clen e) 8) (CljM.keysC e))))]}))
-   (defm 'CljM.vals '[[m CljM.V]] OV
-     (vm 'm OV (bindV '(CljM.elems m) ['it] (list 'if '(CljM.isNil it) (someV vnil*) noneV))
-         {'vmap [['e] (list 'if '(CljM.isNil e) (someV vnil*) (someV '(CljM.mkSeq (<= (CljM.clen e) 8) (CljM.valsC e))))]}))
    ;; take/drop: lazy seqs; of a hash-ordered seq only the whole or nothing is known.
    ;; drop on a vector (clojure.lang.IDrop) is () when nothing remains; on another seq it may
    ;; be () or an empty lazy seq: no claim
@@ -291,6 +287,9 @@
                (bindV '(CljM.findE m h) ['e]
                       (vm 'e OV noneV {'vnil [[] '(CljM.selC m t acc)]
                                        'ventry [['k 'w 'r] (bindV '(CljM.assocC k w acc) ['a2] '(CljM.selC m t a2))]})))
+   ;; (find m k): the map entry of k (the stored key, as RT.find gives it), nil when absent
+   (defm 'CljM.findV '[[m CljM.V] [k CljM.V]] OV
+     (bindV '(CljM.findE m k) ['e] (vm 'e OV noneV {'vnil [[] (someV vnil*)] 'ventry [['k2 'w 'r] (someV (c 'vment 'k2 'w))]})))
    (defm 'CljM.selectKeys '[[m CljM.V] [ks CljM.V]] OV
      (bindV '(CljM.elems ks) ['it] (bindV '(CljM.selC m it CljM.V.vnil) ['e] '(CljM.mapOk (CljM.ord ks) e))))
    (chain-fold 'CljM.getInC '[[m CljM.V] [cs CljM.V]] OV (someV 'm) (bindV '(CljM.get m h) ['x] '(CljM.getInC x t)))
@@ -513,6 +512,29 @@
 (def ^:private misc-forms
   [(m/pred 'CljM.seqQ '{vlist [[it] true] vlseq [[o it] true]})
    (m/pred 'CljM.listQ '{vlist [[it] true]})
+   (m/pred 'CljM.mapEntryQ '{vment [[k w] true]})
+   ;; key and val of a map entry; of anything else they throw (a vector is no Map.Entry)
+   (defm 'CljM.key '[[e CljM.V]] OV (vm 'e OV noneV {'vment [['k 'w] (someV 'k)]}))
+   (defm 'CljM.val '[[e CljM.V]] OV (vm 'e OV noneV {'vment [['k 'w] (someV 'w)]}))
+   ;; RT.keys/vals also project a seq of Map.Entry. Keep nil for an empty
+   ;; input and make no claim if any element fails the entry projection.
+   (defm 'CljM.keys '[[m CljM.V]] OV
+     (vm 'm OV (bindV '(CljM.elems m) ['it]
+                      (list 'if '(CljM.isNil it) (someV vnil*)
+                            (bindV '(CljM.mapC CljM.key it) ['r] (someV '(CljM.mkSeq (CljM.ord m) r)))))
+         {'vmap [['e] (list 'if '(CljM.isNil e) (someV vnil*) (someV '(CljM.mkSeq (<= (CljM.clen e) 8) (CljM.keysC e))))]}))
+   (defm 'CljM.vals '[[m CljM.V]] OV
+     (vm 'm OV (bindV '(CljM.elems m) ['it]
+                      (list 'if '(CljM.isNil it) (someV vnil*)
+                            (bindV '(CljM.mapC CljM.val it) ['r] (someV '(CljM.mkSeq (CljM.ord m) r)))))
+         {'vmap [['e] (list 'if '(CljM.isNil e) (someV vnil*) (someV '(CljM.mkSeq (<= (CljM.clen e) 8) (CljM.valsC e))))]}))
+   ;; (empty coll): the empty collection of coll's kind (a seq's is ()); nil for nil, a map
+   ;; entry and anything that is not a collection
+   (defm 'CljM.empty '[[v CljM.V]] OV
+     (vm 'v OV (someV vnil*) {'vcons [['h 't] noneV] 'ventry [['k 'w 'r] noneV]
+                              'vlist [['it] (someV (c 'vlist vnil*))] 'vlseq [['o 'it] (someV (c 'vlist vnil*))]
+                              'vvec [['it] (someV (c 'vvec vnil*))] 'vmap [['it] (someV (c 'vmap vnil*))]
+                              'vset [['it] (someV (c 'vset vnil*))] 'vment [['k 'w] (someV vnil*)]}))
    (m/pred 'CljM.setQ '{vset [[it] true]})
    (m/pred 'CljM.collQ '{vlist [[it] true] vlseq [[o it] true] vvec [[it] true] vmap [[it] true] vset [[it] true]})
    (m/pred 'CljM.sequentialQ '{vlist [[it] true] vlseq [[o it] true] vvec [[it] true]})
@@ -534,7 +556,7 @@
    (defm 'CljM.caseIn '[[x CljM.V] [cs CljM.V]] OV (bindB '(CljM.memC x cs) ['q] (boolV 'q)))
    (defm 'CljM.invoke3 '[[f CljM.V] [x CljM.V] [d CljM.V]] OV
      (vm 'f OV noneV {'vkw [['s] '(CljM.get3 x f d)] 'vsym [['s] '(CljM.get3 x f d)]
-                      'vmap [['e] '(CljM.get3 f x d)] 'vset [['e] '(CljM.get3 f x d)]}))])
+                      'vmap [['e] '(CljM.get3 f x d)]}))])
 
 (defn model-forms
   "The G2 model forms, in dependency order (after ansatz.clj-model's G1 forms)."

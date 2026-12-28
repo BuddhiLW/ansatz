@@ -19,6 +19,29 @@
   (or @init-medium-env
       (throw (ex-info "bundled Init unavailable" {}))))
 
+(defn- mk-nat-pow-expr [base exponent]
+  (let [nat (e/const' (name/from-string "Nat") [])
+        nat-pow (e/app* (e/const' (name/from-string "instHPow") [lvl/zero lvl/zero])
+                        nat nat
+                        (e/app* (e/const' (name/from-string "instPowNat") [lvl/zero])
+                                nat (e/const' (name/from-string "instNatPowNat") [])))]
+    (e/app* (e/const' (name/from-string "HPow.hPow") [lvl/zero lvl/zero lvl/zero])
+            nat nat nat nat-pow (e/lit-nat base) (e/lit-nat exponent))))
+
+(deftest test-nat-reduce-pow-exponent-bound
+  (let [env (require-env)
+        st (tc/mk-tc-state env)
+        reduce-pow (fn [exponent]
+                     (#'simp/try-hpow-reduce st (mk-nat-pow-expr 2 exponent) {}))]
+    (testing "Nat.reducePow still reduces exponents below the threshold"
+      (let [result (reduce-pow 10)]
+        (is (some? result))
+        (is (= 1024 (e/lit-nat-val (:expr result))))))
+    (testing "the inclusive exponent threshold remains reducible"
+      (is (some? (reduce-pow 256))))
+    (testing "exponents above the default threshold are not evaluated"
+      (is (nil? (reduce-pow 257))))))
+
 (deftest test-simp-succeeds-when-target-is-unchanged
   (let [nat (e/const' (name/from-string "Nat") [])
         goal-type (e/forall' "n" nat
@@ -419,19 +442,32 @@
       (is (e/lam? result)))))
 
 (deftest test-lambda-funext-with-proof
-  (testing "Lambda body rewritten via lemma produces funext proof"
-    (let [env (require-env) st (tc/mk-tc-state env)
-          lemmas (simp/make-simp-lemmas env ["Nat.add_zero"])
-          idx (simp/build-lemma-index st env lemmas)
-          nat-e (e/const' (name/from-string "Nat") [])
-          lhs (:lhs-pattern (first lemmas))]
-      (when lhs
-        (let [expr (e/lam "x" nat-e lhs :default)
-              result (#'simp/simp-expr* st env idx expr
-                                        {:max-depth 20 :single-pass? false :max-steps (atom 0)
-                                         :cache (atom {}) :to-unfold #{} :discharge-depth 0})]
-          ;; Should have a proof (funext)
-          (is (some? (:proof? result))))))))
+  ;; Lean v4.36.0 isRflTheorem: `Nat.zero_add` is not an rfl theorem, `Nat.add_zero` is (its
+  ;; proof is `rfl`), and a rewrite by an rfl theorem carries no proof (Simp.Result.proof? none)
+  (doseq [[lemma rfl?] [["Nat.zero_add" false] ["Nat.add_zero" true]]]
+    (testing (str "Lambda body rewritten via " lemma)
+      (let [env (require-env) st (tc/mk-tc-state env)
+            lemmas (simp/make-simp-lemmas env [lemma])
+            idx (simp/build-lemma-index st env lemmas)
+            nat-e (e/const' (name/from-string "Nat") [])
+            lhs (:lhs-pattern (first lemmas))]
+        (is (= rfl? (boolean (:rfl (first lemmas)))))
+        (when lhs
+          (let [expr (e/lam "x" nat-e lhs :default)
+                result (#'simp/simp-expr* st env idx expr
+                                          {:max-depth 20 :single-pass? false :max-steps (atom 0)
+                                           :cache (atom {}) :to-unfold #{} :discharge-depth 0})]
+            (is (not= expr (:expr result)))
+            ;; a funext proof, unless the rewrite is definitional
+            (is (= (not rfl?) (some? (:proof? result))))))))))
+
+(deftest rfl-theorems-follow-lean
+  ;; test/lean/nat_operator_spelling.lean: Lean isRflTheorem (SimpTheorems.lean isRflProofCore) — a proof
+  ;; `rfl`/`Eq.refl`, `Eq.symm` of one, or an application of an rfl theorem
+  (let [env (require-env)]
+    (doseq [[n expected] [["Nat.add_eq" true] ["Nat.add_zero" true] ["List.length_cons" true]
+                          ["Nat.zero_add" false] ["Nat.ble_eq" false]]]
+      (is (= expected (boolean (:rfl (first (simp/make-simp-lemmas env [n]))))) n))))
 
 ;; ============================================================
 ;; @[congr] theorem tests
@@ -578,3 +614,13 @@
       (when (and (= "Eq" head-name) (= 3 (count args)))
         (is (not= (first args) (e/const' (name/from-string "True") []))
             "Eq type param should not be corrupted to True")))))
+
+(deftest fun-info-is-local-to-the-heads-context
+  (let [env (require-env)
+        nat (e/const' (name/from-string "Nat") [])
+        info (fn [binder]
+               (let [ty (e/forall' "x" nat nat binder)
+                     st (tc/mk-tc-state-with-locals env {50 {:name "f" :type ty}})]
+                 (get-in (#'simp/get-fun-info st env (e/fvar 50) 1) [:param-infos 0 :binder-info])))]
+    (is (= :default (info :default)))
+    (is (= :implicit (info :implicit)))))

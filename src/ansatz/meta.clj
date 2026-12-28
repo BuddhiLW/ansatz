@@ -13,6 +13,7 @@
             [ansatz.kernel.name :as name]
             [ansatz.kernel.reduce :as red]
             [ansatz.kernel.tc :as tc]
+            [ansatz.tactic.discr-tree :as dt]
             [clojure.string :as str]))
 
 (def empty-context
@@ -506,30 +507,58 @@
 (defn- fvar-id-from-expr [x]
   (when (e/fvar? x) (e/fvar-id x)))
 
-(defn- try-expand-delayed [mctx go expr]
-  (let [[head args] (e/get-app-fn-args expr)]
-    (if-not (e/mvar? head)
+(defn- delayed-spine [mctx expr]
+  (when (seq (:delayed-assignment mctx))
+    (loop [f expr n 0]
+      (if (e/app? f)
+        (recur (e/app-fn f) (inc n))
+        (when-let [d (and (e/mvar? f) (delayed-assignment mctx (e/mvar-id f)))]
+          [d (max 1 (- (count (:fvars d)) n))])))))
+
+(defn- try-expand-delayed [go expr {:keys [fvars mvar-id-pending]}]
+  (let [pending (go (e/mvar mvar-id-pending))]
+    ;; The pending value has already been zonked. Re-entering it with a fresh
+    ;; cache here would be exponential for nested delayed assignments.
+    (if (.hasExprMVar ^ansatz.kernel.Expr pending)
       expr
-      (let [id (e/mvar-id head)]
-        (if-let [{:keys [fvars mvar-id-pending]} (delayed-assignment mctx id)]
-          (if (> (count fvars) (count args))
-            expr
-            (let [pending (go (e/mvar mvar-id-pending))]
-              ;; Lean instantiateMVars: `if newVal.hasExprMVar then` keep the delayed
-              ;; application. `pending` is already instantiated, so any expression mvar
-              ;; left in it is unsolved; the O(1) flag decides, where re-zonking it
-              ;; (contains-unsolved-expr-mvar?) with a fresh cache re-entered every
-              ;; nested delayed assignment: exponential in their nesting depth.
-              (if (.hasExprMVar ^ansatz.kernel.Expr pending)
-                expr
-                (let [fvar-ids (mapv fvar-id-from-expr fvars)]
-                  (if (every? some? fvar-ids)
-                    (let [body (e/abstract-many pending fvar-ids)
-                          n (count fvar-ids)
-                          applied (e/instantiate body (subvec (vec args) 0 n))]
-                      (reduce e/app applied (subvec (vec args) n)))
-                    expr)))))
+      (let [ids (mapv fvar-id-from-expr fvars)]
+        (if (every? some? ids)
+          (let [args (e/get-app-args expr)
+                n (count ids)
+                body (e/abstract-many pending ids)]
+            (reduce e/app (e/instantiate body (subvec args 0 n)) (subvec args n)))
           expr)))))
+
+(defn- update-app [app f a]
+  (if (and (identical? f (e/app-fn app)) (identical? a (e/app-arg app)))
+    app (e/app f a)))
+
+(defn- finish-app [mctx go app f a]
+  (let [rebuilt (update-app app f a)
+        [d left] (delayed-spine mctx f)]
+    (if (= left 1) (try-expand-delayed go rebuilt d) rebuilt)))
+
+(defn- visit-app-prefixes [mctx go ^java.util.IdentityHashMap cache expr]
+  ;; Like Lean's visit_nonmvar_app, retain unchanged prefixes. Collect args
+  ;; only at a saturated delayed assignment, never at every prefix.
+  (let [[base apps] (loop [f expr apps ()]
+                      (if (and (e/app? f) (.hasMVar ^ansatz.kernel.Expr f) (not (.containsKey cache f)))
+                        (recur (e/app-fn f) (conj apps f))
+                        [(go f) apps]))]
+    (loop [f base apps apps [d left] (delayed-spine mctx base)]
+      (let [app (first apps)
+            a (go (e/app-arg app))
+            rebuilt (update-app app f a)
+            result (if (= left 1) (try-expand-delayed go rebuilt d) rebuilt)]
+        (.put cache app result)
+        (if-let [more (next apps)]
+          (recur result more (cond
+                               (not d) nil
+                               (> left 1) [d (dec left)]
+                               ;; A successful substitution can expose another
+                               ;; delayed head. An unresolved one stays stuck.
+                               (not (identical? result rebuilt)) (delayed-spine mctx result)))
+          result)))))
 
 (defn- beta-rev
   "Lean v4.33.1 kernel/instantiate.cpp apply_beta (preserve_data=false, zeta=true).
@@ -567,10 +596,12 @@
   [mctx expr]
   (let [cache (java.util.IdentityHashMap.)
         visiting (atom #{})]
-    (letfn [(go [expr]
+    (letfn [(go [^ansatz.kernel.Expr expr]
                 (or (.get cache expr)
                     (let [result
-                          (case (e/tag expr)
+                          (case (if (.hasMVar expr) (e/tag expr) :ground)
+                            ;; an mvar-free subterm (the O(1) flag) instantiates to itself
+                            :ground expr
                             :mvar (let [id (e/mvar-id expr)]
                                     (if-let [s (expr-assignment mctx id)]
                                       (do
@@ -597,13 +628,14 @@
                                      ;; Lean v4.33.1 library/instantiate_mvars.cpp:
                                      ;; instantiate_direct_fn::visit_app_beta.
                                      (beta-rev (go h) (mapv go (e/get-app-args expr)))
-                                     (let [f (go (e/app-fn expr))
-                                           a (go (e/app-arg expr))
-                                           rebuilt (if (and (identical? f (e/app-fn expr))
-                                                            (identical? a (e/app-arg expr)))
-                                                     expr
-                                                     (e/app f a))]
-                                       (try-expand-delayed mctx go rebuilt))))
+                                     ;; Visit the outer argument in go's own stack frame,
+                                     ;; even for deeply right-nested multi-argument calls.
+                                     (let [f (e/app-fn expr)]
+                                       (finish-app mctx go expr
+                                                   (if (and (e/app? f) (.hasMVar f) (not (.containsKey cache f)))
+                                                     (visit-app-prefixes mctx go cache f)
+                                                     (go f))
+                                                   (go (e/app-arg expr))))))
                             :lam (let [t (go (e/lam-type expr))
                                        b (go (e/lam-body expr))]
                                    (if (and (identical? t (e/lam-type expr))
@@ -883,33 +915,42 @@
 
 (defn instantiate-lctx-mvars
   "Instantiate assigned expression and level metavariables in every declaration
-   in an Ansatz local context."
-  [mctx lctx]
+   in an Ansatz local context. `memo` (an IdentityHashMap, optional) shares the work across
+   calls under the same assignment: metavariables declared in one scope share its
+   declarations, so syncing all of them zonks each declaration once."
+  ([mctx lctx] (instantiate-lctx-mvars mctx lctx nil))
+  ([mctx lctx ^java.util.IdentityHashMap memo]
   ;; A declaration whose type and value zonk to themselves (no assigned mvar in them, the
   ;; common case) is kept, so a sorted lctx is only rebuilt along the keys that changed.
-  (let [zonk-decl (fn [decl]
-                    (let [t (:type decl) v (:value decl)
-                          t' (when t (zonk-expr mctx t))
-                          v' (when v (zonk-expr mctx v))]
-                      (if (and (identical? t t') (identical? v v'))
-                        decl
-                        (cond-> decl t (assoc :type t') v (assoc :value v')))))]
-    (if (sorted? lctx)
-      (reduce-kv (fn [acc id decl]
-                   (let [decl' (zonk-decl decl)]
-                     (if (identical? decl decl') acc (assoc acc id decl'))))
-                 lctx lctx)
-      (reduce-kv (fn [acc id decl] (assoc acc id (zonk-decl decl))) (red/empty-lctx) lctx))))
+   (let [zonk-decl* (fn [decl]
+                      (let [t (:type decl) v (:value decl)
+                            t' (when t (zonk-expr mctx t))
+                            v' (when v (zonk-expr mctx v))]
+                        (if (and (identical? t t') (identical? v v'))
+                          decl
+                          (cond-> decl t (assoc :type t') v (assoc :value v')))))
+         zonk-decl (if memo
+                     (fn [decl]
+                       (or (.get memo decl)
+                           (let [d (zonk-decl* decl)] (.put memo decl d) d)))
+                     zonk-decl*)]
+     (if (sorted? lctx)
+       (reduce-kv (fn [acc id decl]
+                    (let [decl' (zonk-decl decl)]
+                      (if (identical? decl decl') acc (assoc acc id decl'))))
+                  lctx lctx)
+       (reduce-kv (fn [acc id decl] (assoc acc id (zonk-decl decl))) (red/empty-lctx) lctx)))))
 
 (defn instantiate-mvar-decl-mvars
   "Instantiate assigned mvars in a metavariable declaration's local context and
-   type, then store the updated declaration."
-  [mctx id]
-  (let [decl (expr-decl! mctx id)]
-    (assoc-in mctx [:decls id]
-              (-> decl
-                  (update :lctx #(instantiate-lctx-mvars mctx %))
-                  (update :type #(zonk-expr mctx %))))))
+   type, then store the updated declaration. `memo` as in `instantiate-lctx-mvars`."
+  ([mctx id] (instantiate-mvar-decl-mvars mctx id nil))
+  ([mctx id memo]
+   (let [decl (expr-decl! mctx id)]
+     (assoc-in mctx [:decls id]
+               (-> decl
+                   (update :lctx #(instantiate-lctx-mvars mctx % memo))
+                   (update :type #(zonk-expr mctx %)))))))
 
 (declare infer-type is-def-eq)
 
@@ -1570,10 +1611,7 @@
   [env x]
   (let [[h args] (e/get-app-fn-args x)]
     (when-let [body (#'red/try-unfold-def env h)]
-      (loop [f body args (seq args)]
-        (if (and args (e/lam? f))
-          (recur (e/instantiate1 (e/lam-body f) (first args)) (next args))
-          (reduce e/app f args))))))
+      (#'red/apply-beta body args false))))
 
 (defn- unfold-proj-inst
   "Lean's `unfoldProjInst?` (WHNF.lean): at `.instances` or `.implicit` a class projection
@@ -1789,7 +1827,7 @@
                                 (e/const' (name/from-string "instAddNat") []))
                         x (mk-nat-lit k)))))
 
-(declare is-def-eq)
+(declare is-def-eq synth-pending)
 
 (defn- is-def-eq-offset
   "Lean's `isDefEqOffset`: `s + k₁ =?= t + k₂` and `s + k =?= v` on Nat by offset arithmetic.
@@ -1813,10 +1851,297 @@
           (when-let [v2 (eval-nat mctx t)]
             (when (nat-type?) (if (= v1 v2) mctx ::false))))))))
 
+;; ── Unification hints (Lean Meta/UnificationHint.lean) ────────────────────────────────────
+;; The `:unification-hints` extension is Lean's `UnificationHints` (unificationHintExtension's
+;; state): a discrimination tree keyed by each hint's left-hand side whose values are the hints'
+;; declarations. Its entries come from the environment's `@[unification_hint]` rows (ansatz.attrs:
+;; the bundled Init tier and stores carry Init/Hints.lean's `Not p =?= p → False` as Lean's
+;; extension does) and from add-unification-hint (the attribute, `a/unif-hint`).
+
+(def ^:private hint-dependency-sentinel -7350001)
+
+(defn- mentions-fvar? [x id]
+  (and (e/has-fvar-flag x)
+       (case (e/tag x)
+         :fvar (= id (e/fvar-id x))
+         :app (or (mentions-fvar? (e/app-fn x) id) (mentions-fvar? (e/app-arg x) id))
+         :lam (or (mentions-fvar? (e/lam-type x) id) (mentions-fvar? (e/lam-body x) id))
+         :forall (or (mentions-fvar? (e/forall-type x) id) (mentions-fvar? (e/forall-body x) id))
+         :let (or (mentions-fvar? (e/let-type x) id) (mentions-fvar? (e/let-value x) id)
+                  (mentions-fvar? (e/let-body x) id))
+         :mdata (mentions-fvar? (e/mdata-expr x) id)
+         :proj (mentions-fvar? (e/proj-struct x) id)
+         false)))
+
+(defn- hint-eq
+  "Lean decodeConstraint: `x` is `@Eq α lhs rhs` → [lhs rhs]."
+  [x]
+  (let [[h args] (e/get-app-fn-args x)]
+    (when (and (e/const? h) (= "Eq" (name/->string (e/const-name h))) (= 3 (count args)))
+      [(nth args 1) (nth args 2)])))
+
+(defn- decode-unification-hint*
+  "Lean decodeUnificationHint: {:lhs :rhs :constraints} or {:error message}."
+  [body]
+  (loop [x body cs []]
+    (if (e/forall? x)
+      (if-let [c (hint-eq (e/forall-type x))]
+        ;; a constraint may not be depended upon (Lean: "unexpected dependency")
+        (let [sentinel (e/fvar hint-dependency-sentinel)
+              b (e/instantiate1 (e/forall-body x) sentinel)]
+          (if (mentions-fvar? b hint-dependency-sentinel)
+            {:error "invalid unification hint constraint, unexpected dependency"}
+            (recur b (conj cs c))))
+        {:error "invalid unification hint constraint, unexpected term"})
+      (if-let [[lhs rhs] (hint-eq x)]
+        {:lhs lhs :rhs rhs :constraints cs}
+        {:error "invalid unification hint constraint, unexpected term"}))))
+
+(defn decode-unification-hint
+  "Lean decodeUnificationHint: the body of a hint's value (its binders opened as loose bvars,
+   `nvars` of them) is `c₁ = d₁ → … → lhs = rhs`. Returns {:nvars :lhs :rhs :constraints
+   [[c d] …]}, or nil when the body has another shape."
+  [value]
+  (let [[nvars body] (loop [v value n 0] (if (e/lam? v) (recur (e/lam-body v) (inc n)) [n v]))
+        d (decode-unification-hint* body)]
+    (when-not (:error d)
+      (assoc d :nvars nvars))))
+
+(defn- hint-keys
+  "Lean addUnificationHint: `DiscrTree.mkPath hint.pattern.lhs` at reducible transparency, the
+   hint's variables as wildcards (here its loose bound variables, which key as `*`)."
+  [env lhs]
+  (dt/expr->keys (tc/mk-tc-state env) env lhs))
+
+(defn- hint-trie [env]
+  (:tree (env/get-extension env :unification-hints) dt/empty-trie))
+
+(defn- insert-hint
+  "Lean UnificationHints.add: DiscrTree.insertKeyValue, which replaces an equal value at the same
+   keys (a hint registered twice is one candidate)."
+  [env keys entry]
+  (let [trie (hint-trie env)
+        node (reduce (fn [node k] (get-in node [:children k])) trie keys)]
+    (if (some #(= (:name %) (:name entry)) (:values node))
+      env
+      (env/update-extension env :unification-hints {}
+                            assoc :tree (dt/trie-insert trie keys entry)))))
+
+(defn- hint-name ^ansatz.kernel.Name [n]
+  (if (instance? ansatz.kernel.Name n) n (name/from-string (str n))))
+
+(defn add-unification-hint-entry
+  "Lean's unificationHintExtension addImportedFn: `env` with the imported hint `decl-name` (an
+   `@[unification_hint]` row) entered in the tree, keyed by its pattern's left-hand side. Imported
+   entries are not validated again; a declaration that is not a hint is not entered."
+  [env decl-name]
+  (let [n (hint-name decl-name)]
+    (if-let [{:keys [lhs]} (some-> (env/lookup env n) env/ci-value decode-unification-hint)]
+      (insert-hint env (hint-keys env lhs) {:name n})
+      env)))
+
+(declare is-def-eq synth-pending)
+
+(defn- open-hint
+  "Lean lambdaMetaTelescope on a hint's value, with its level parameters instantiated by fresh
+   level metavariables: [mctx body [[mvar-id binder-info] …]]."
+  [mctx st value level-params]
+  (let [lids (vec (repeatedly (count level-params) #(swap! (:next-id st) inc)))
+        mctx (reduce add-level-mvar-decl mctx lids)
+        v (if (seq level-params)
+            (e/instantiate-level-params value (zipmap level-params (map lvl/mvar lids)))
+            value)]
+    (loop [v v mctx mctx xs []]
+      (if (e/lam? v)
+        (let [id (swap! (:next-id st) inc)]
+          (recur (e/instantiate1 (e/lam-body v) (e/mvar id))
+                 (add-expr-mvar-decl mctx id (e/lam-type v) (:lctx st))
+                 (conj xs [id (e/lam-info v)])))
+        [mctx v xs]))))
+
+(defn add-unification-hint
+  "Lean addUnificationHint (the `@[unification_hint]` attribute): `env` with definition
+   `decl-name`, whose value is a hint, entered in the `:unification-hints` tree. As in Lean the
+   hint is validated first: with its variables as metavariables, each constraint and then the
+   pattern must unify (validateHint, at default transparency)."
+  [env decl-name]
+  (let [n (hint-name decl-name)
+        ci (env/lookup env n)]
+    (when-not (and ci (.isDef ^ansatz.kernel.ConstantInfo ci))
+      (throw (ex-info "invalid unification hint, it must be a definition" {:name n})))
+    (let [st (tc/mk-tc-state env)
+          [mctx body _] (open-hint empty-context st (env/ci-value ci) (vec (env/ci-level-params ci)))
+          {:keys [error lhs rhs constraints]} (decode-unification-hint* body)]
+      (when error
+        (throw (ex-info error {:name n})))
+      (binding [*transparency* :default]
+        (let [mctx (reduce (fn [mctx [c d]]
+                             (or (is-def-eq mctx st c d)
+                                 (throw (ex-info "invalid unification hint, failed to unify constraint left-hand-side with right-hand-side"
+                                                 {:name n :lhs c :rhs d}))))
+                           mctx constraints)]
+          (when-not (is-def-eq mctx st lhs rhs)
+            (throw (ex-info "invalid unification hint, failed to unify pattern left-hand-side with right-hand-side"
+                            {:name n :lhs lhs :rhs rhs})))))
+      (insert-hint env (hint-keys env (:lhs (decode-unification-hint (env/ci-value ci)))) {:name n}))))
+
+;; A corpus exported before the `unification-hint` rows (a store imported before them) carries
+;; no hint at all, while Lean has Init/Hints.lean's in every environment importing Init. For such a
+;; LEGACY corpus only, the hint is entered with its value built here from `Not`, `Eq` and `False`
+;; (the name is the one Lean v4.36.0 gives the declaration). Re-import the store with
+;; scripts/dump_attrs.lean to read it from the environment instead.
+
+(def ^:private legacy-init-hint-name
+  (name/from-string "hint._@.Init.Hints.1215944719._hygCtx._hyg.3"))
+
+(defn with-legacy-init-hint
+  "LEGACY: `env`, whose attribute corpus has no `unification-hint` rows, with Init's
+   `Not p =?= p → False` entered (built from `Not`, `Eq` and `False` when the env has them) and
+   marked `:unification-hints-legacy`."
+  [env]
+  (if-not (every? #(env/lookup env (name/from-string %)) ["Not" "Eq" "False"])
+    env
+    (let [prop (e/sort' lvl/zero)
+          p (e/bvar 0)
+          value (e/lam "p" prop
+                       (e/app* (e/const' (name/from-string "Eq") [(lvl/succ lvl/zero)])
+                               prop
+                               (e/app (e/const' (name/from-string "Not") []) p)
+                               (e/forall' "a" p (e/const' (name/from-string "False") []) :default))
+                       :default)]
+      (-> (insert-hint env (hint-keys env (:lhs (decode-unification-hint value)))
+                       {:name legacy-init-hint-name :value value :level-params []})
+          (env/with-extension :unification-hints-legacy true)))))
+
+(defn- hint-decl
+  "{:value :level-params} of a candidate (Lean getConstInfo candidate), or nil."
+  [env {:keys [name value level-params]}]
+  (if value
+    {:value value :level-params level-params}
+    (when-let [ci (env/lookup env name)]
+      {:value (env/ci-value ci) :level-params (vec (env/ci-level-params ci))})))
+
+(def ^:private hint-tables
+  "env → {:root-names :root-other? :reducing (name → bool memo) :java UnifHint memo} (weak in the env)."
+  (java.util.WeakHashMap.))
+
+(defn- hint-table [env]
+  (locking hint-tables
+    (or (.get ^java.util.WeakHashMap hint-tables env)
+        (let [root-keys (keys (:children (hint-trie env)))
+              table {:root-names (into #{} (keep #(when (= :const (:tag %)) (:name %))) root-keys)
+                     :root-other? (boolean (some #(not= :const (:tag %)) root-keys))
+                     :empty? (empty? root-keys)
+                     :reducing (java.util.concurrent.ConcurrentHashMap.)
+                     :java (java.util.concurrent.ConcurrentHashMap.)}]
+          (.put ^java.util.WeakHashMap hint-tables env table)
+          table))))
+
+(defn- root-may-reduce?
+  "Whether reduceDT at the root (whnfCore, reducible unfolding, the Nat.add spelling) may change
+   the key of an application headed by the constant `n`: anything but a constructor, an inductive
+   type, an axiom, a theorem, an opaque or a definition with regular hints."
+  [env ^ansatz.kernel.Name n]
+  (let [ci ^ansatz.kernel.ConstantInfo (env/lookup env n)]
+    (boolean
+     (or (nil? ci)
+         (= "Nat.add" (name/->string n))
+         (not (or (.isCtor ci) (.isInduct ci) (.isAxiom ci) (.isThm ci) (.isOpaq ci)
+                  (and (.isDef ci) (not= :abbrev (env/get-reducibility-hints ci)))))))))
+
+(defn hint-candidates
+  "Lean `UnificationHints.discrTree.getMatch t` (tryUnificationHints): the hint entries whose
+   key path matches `t`, keyed as Lean's getMatch keys a query (no argument is ignored). When no
+   root key of the tree can be reached from `t`'s head the tree is not walked: its key stays the
+   head (root-may-reduce?) and no root edge has it."
+  [env t]
+  (let [{:keys [root-names root-other? empty? ^java.util.Map reducing]} (hint-table env)]
+    (if empty?
+      []
+      (let [head (e/get-app-fn t)]
+        (if (and (e/const? head) (not root-other?)
+                 (not (contains? root-names (e/const-name head)))
+                 (not (.computeIfAbsent reducing (e/const-name head)
+                                        (reify java.util.function.Function
+                                          (apply [_ n] (root-may-reduce? env n))))))
+          []
+          (dt/lookup-simp-tree nil env (hint-trie env) t))))))
+
+(def ^:private no-java-hint (Object.))
+
+(defn- java-hint-index
+  "The env's hints for the restricted checker (TypeChecker.setUnifHints): getMatch through
+   hint-candidates; level-polymorphic hints are left to the Meta unifier."
+  ^ansatz.kernel.TypeChecker$UnifHintIndex [env]
+  (when-not (:empty? (hint-table env))
+    (let [^java.util.Map memo (:java (hint-table env))
+          compile (fn [entry]
+                    (let [{:keys [value level-params]} (hint-decl env entry)
+                          {:keys [nvars lhs rhs constraints]} (when value (decode-unification-hint value))]
+                      (if (and lhs (empty? level-params))
+                        (ansatz.kernel.TypeChecker$UnifHint.
+                         (:name entry) (int nvars) lhs rhs
+                         (into-array ansatz.kernel.Expr (map first constraints))
+                         (into-array ansatz.kernel.Expr (map second constraints)))
+                        no-java-hint)))]
+      (reify ansatz.kernel.TypeChecker$UnifHintIndex
+        (getMatch [_ t]
+          (into-array ansatz.kernel.TypeChecker$UnifHint
+                      (keep (fn [entry]
+                              (let [h (.computeIfAbsent memo (:name entry)
+                                                        (reify java.util.function.Function
+                                                          (apply [_ _] (compile entry))))]
+                                (when-not (identical? h no-java-hint) h)))
+                            (hint-candidates env t))))))))
+
+(def ^:dynamic ^:private *unification-hints?*
+  "Lean's `Meta.Config.unificationHints`; a hint's pattern is matched with it off."
+  true)
+
+(defn- synth-hint-instances
+  "Lean tryCandidate's last step: each instance-implicit variable of the hint is synthesized
+   (trySynthInstance of its type) and unified with its value; nil when one fails."
+  [mctx st bound xs]
+  (reduce (fn [mctx [id info]]
+            (if-not (= :inst-implicit info)
+              mctx
+              (let [x (e/mvar id)]
+                (or (if (expr-assigned? mctx id)
+                      (let [fresh (swap! (:next-id st) inc)
+                            mctx' (add-expr-mvar-decl mctx fresh (:type (expr-decl! mctx id)) (:lctx st)
+                                                      {:kind :synthetic :inst-implicit? true})]
+                        (some-> (synth-pending mctx' st fresh) (is-def-eq st bound x (e/mvar fresh))))
+                      (synth-pending mctx st id))
+                    (reduced nil)))))
+          mctx xs))
+
+(defn- try-unification-hints
+  "Lean tryUnificationHints t s: each candidate of the tree for `t` whose pattern unifies with `t`
+   and `s` (isDefEqPattern: reducible, hints off), then its constraints and instance-implicit
+   variables (tryCandidate). The hint's variables are fresh metavariables, its level parameters
+   fresh level metavariables."
+  [mctx st bound t s]
+  (when (and *unification-hints?* (not (e/mvar? t)))
+    (let [env (:env st)]
+      (some (fn [entry]
+              (when-let [{:keys [value level-params]} (hint-decl env entry)]
+                (let [[mctx body xs] (open-hint mctx st value level-params)
+                      {:keys [error lhs rhs constraints]} (decode-unification-hint* body)]
+                  (when-not error
+                    (when-let [mctx (binding [*unification-hints?* false *transparency* :reducible]
+                                      (some-> (is-def-eq mctx st bound lhs t)
+                                              (is-def-eq st bound rhs s)))]
+                      (some-> (reduce (fn [mctx [c d]] (or (is-def-eq mctx st bound c d) (reduced nil)))
+                                      mctx constraints)
+                              (synth-hint-instances st bound xs)))))))
+            (hint-candidates env (zonk-expr mctx t))))))
+
 ;; ── Closed comparisons at a restricted transparency ───────────────────────────────────────
 
 (def ^:private unfold-predicates
-  "env → {mode → java Predicate<Name>} (weak in the env)."
+  "env → {mode → java Predicate<Name>} (weak in the env). A predicate holds its env only weakly:
+   a WeakHashMap value that references its own key keeps the key reachable, so a predicate
+   closing over the env retained every env ever compared at a restricted transparency."
   (java.util.WeakHashMap.))
 
 (defn- unfold-predicate
@@ -1837,8 +2162,13 @@
           (let [matchers (env/get-extension env :matcher-info {})
                 memo (java.util.concurrent.ConcurrentHashMap.)
                 proj-inst? (contains? #{:instances :implicit} mode)
+                ;; The TypeChecker that consults this predicate holds the env itself.
+                env-ref (java.lang.ref.WeakReference. env)
                 decide (fn [n]
-                         (let [s (name/->string n)]
+                         (let [env (or (.get env-ref)
+                                       (throw (IllegalStateException.
+                                               "unfold predicate used after its environment was collected")))
+                               s (name/->string n)]
                            (boolean (or (can-unfold-default? env n mode)
                                         ;; a class field (`LE.le α inst a b`) reduces when its
                                         ;; instance does: Lean's unfoldProjInst? at `.instances`
@@ -1877,7 +2207,8 @@
     (let [env (:env st)
           mode *transparency*
           jtc (tc/java-tc-meta-restricted st [::restricted mode] (unfold-predicate env mode)
-                                          (when-not (= mode :implicit) (unfold-predicate env :implicit)))]
+                                          (when-not (= mode :implicit) (unfold-predicate env :implicit))
+                                          (java-hint-index env))]
       (if-not jtc
         (when (tc/is-def-eq st a b) mctx)
         (or (when (.isDefEq jtc a b) mctx)
@@ -2122,7 +2453,10 @@
                      ;; synthPending, through unstuckMVar on either side) and retry.
                      (when-let [mctx' (or (unstuck-mvar mctx st a')
                                           (unstuck-mvar mctx st b'))]
-                       (is-def-eq mctx' st bound a b)))))))))))
+                       (is-def-eq mctx' st bound a b))
+                     ;; isDefEqOnFailure: tryUnificationHints t s <||> tryUnificationHints s t
+                     (try-unification-hints mctx st bound a' b')
+                     (try-unification-hints mctx st bound b' a'))))))))))
 
 (declare local-decl-depends-on?)
 

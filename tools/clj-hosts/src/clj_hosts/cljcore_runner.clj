@@ -4,28 +4,32 @@
 
      clojure -M:cljcore -m clj-hosts.cljcore-runner PROFILE… -- CORPUS…
 
-   PROFILE is jvm112, bb, js or nbb; the host name printed is model-PROFILE. Per profile, each
-   corpus file is read with the 1.12 reader (features :clj for jvm112/bb, :cljs for js/nbb) in
+   PROFILE is jvm112, jvm113, bb, js or nbb; the host name printed is model-PROFILE. Per profile,
+   each corpus file is read with the 1.12 reader (features :clj for jvm112/jvm113/bb, :cljs for js/nbb) in
    the scratch namespace; for each probe the :setup forms and then (fn [] FORM) go through the
    CljCore front end (macroexpanded by this Clojure 1.12) and run under the profile's Host with
    the default oracle, then, where the host's claim differs and the run consulted the oracle, a
    bounded search for an oracle that produces it (§7.2, `search`), and a budget of moves. One
    session per profile, so defs carry over between probes, as in the hosts' one-process runs.
 
-   Outcomes: the claim of a value, a throw or a rejection in clj-hosts.norm's normal form, or
-   {:no-claim true} (the front end's no claim, the model's no claim, or the budget exhausted),
-   with the reason in :detail, and the search in :detail :oracle."
+   Outcomes: the claim of a value, a throw or a rejection in clj-hosts.norm's normal form,
+   {:outside true} (the form is not a CljCore program: the fragment boundary, D24), or
+   {:no-claim true} (the front end's no claim, the model's no claim, a resource limit), with
+   the cause in :detail (:cause, a key of ansatz.clj-core.causes/registry, its :class, :ref and
+   the :reason), and the search in :detail :oracle."
   (:require [ansatz.core :as a]
             [ansatz.clj-core :as cc]
+            [ansatz.clj-core.causes :as causes]
             [ansatz.clj-core.eval :as ev]
             [ansatz.clj-core.front :as front]
             [clj-hosts.norm :as norm]
+            [clj-hosts.verdict :as verdict]
             [clojure.edn]
             [clojure.string]))
 
 (def scratch-ns "clj-hosts.scratch")
 
-(def features {"jvm112" #{:clj} "bb" #{:clj} "js" #{:cljs} "nbb" #{:cljs}})
+(def features {"jvm112" #{:clj} "jvm113" #{:clj} "bb" #{:clj} "js" #{:cljs} "nbb" #{:cljs}})
 
 (defn- the-scratch []
   (let [n (create-ns (symbol scratch-ns))]
@@ -77,7 +81,21 @@
 
 (defn- unclaimable? [e] (::ev/unclaimable (ex-data e)))
 
-(defn- no-claim [reason] {:claim {:no-claim true} :detail {:reason reason}})
+(defn- no-claim
+  "The outcome of cause k (a key of ansatz.clj-core.causes/registry; nil: unattributed, which
+   the comparison and the module's gate reject), with the front end's message as the reason
+   when there is one."
+  [k & [msg]]
+  (let [e (causes/entry k)]
+    {:claim (if (= :outside (:class e)) {:outside true} {:no-claim true})
+     :detail (cond-> {:cause k :reason (or msg (:text e) "no cause recorded")}
+               e (assoc :class (:class e) :ref (:ref e) :text (:text e)))}))
+
+(def ^:private unclaimable-cause
+  {:unrealized-lazy-object :observe/unrealized :unrealized-iterate :observe/unrealized
+   :unrealized-cycle :observe/unrealized :unbounded-range :observe/unrealized
+   :unbounded-repeat :observe/unrealized :lazy-object-missing :observe/unrealized
+   :hash-ordered-seq :hash/order :closure-called :observe/closure :multifn :multi/fn-class})
 
 (defn outcome
   "A probe outcome of ev/run-probe in the harness format."
@@ -85,19 +103,23 @@
   (try
     (cond
       (:rejected o) {:claim {:rejected true} :detail {:message (:rejected o)}}
-      (:no-claim o) (no-claim (:no-claim o))
+      (:outside o) (no-claim (:cause o) (:outside o))
+      (:no-claim o) (no-claim (:cause o) (:no-claim o))
       (:setup-failed o) (let [so (outcome (:setup-failed o))]
                           (if (or (:throws (:claim so)) (:rejected (:claim so)))
                             {:claim {:rejected true} :detail (:detail so) :setup-failed true}
                             so))
+      ;; a lazy sequence in the result is read through the heap after the run (S4b)
       (:result o) (let [r (:result o)]
                     (case (long (nth r 0))
-                      0 (norm/value-outcome (ev/decode (nth r 1)))
-                      1 (norm/thrown-outcome (ev/thrown-object (nth r 1)) :call)
-                      2 (no-claim "the model makes no claim")
-                      3 (no-claim "the budget was exhausted"))))
+                      0 (norm/value-outcome (ev/with-heap (:heap o) (ev/decode (nth r 1))))
+                      1 (norm/thrown-outcome (ev/with-heap (:heap o) (ev/thrown-object (nth r 1))) :call)
+                      2 (no-claim (ev/why-cause (nth r 1)))
+                      3 (no-claim (if (= :depth (nth r 1 nil)) :resource/depth :resource/budget)))))
     (catch clojure.lang.ExceptionInfo e
-      (if-let [u (unclaimable? e)] (no-claim (str "unclaimable: " u)) (throw e)))))
+      (if-let [u (unclaimable? e)]
+        (no-claim (get unclaimable-cause u :observe/value) (str "unclaimable: " u))
+        (throw e)))))
 
 ;; ── The oracle search (§7.2) ────────────────────────────────────────────────────────────────
 ;; A host outcome conforms when some oracle produces it. Each probe runs first under the default
@@ -109,8 +131,9 @@
 ;; - hash positions: injective in consult order, its reverse, and guided by the host claim (the
 ;;   keys in the order they first appear in it); every weak order when at most 4 keys were
 ;;   consulted (exhaustive);
-;; - literal orders: every permutation when the probe's hash-ordered literals all have the same
-;;   size n <= 4 and at most 2 were consulted (exhaustive); otherwise repairs guided by the host
+;; - literal orders: every permutation of every consulted literal when (n!)^q <= 216, n the
+;;   largest literal size in the probe and q the literals consulted (exhaustive: an index ranges
+;;   over n!, and a literal of k <= n parts takes it mod k!); otherwise repairs guided by the host
 ;;   claim: where the model's claim and the host's hold the same items in another order, the
 ;;   permutation that reorders them is composed with the literal's current one.
 ;; The search stops at `search-bound` runs. Not found: the claim of the default oracle, with
@@ -119,13 +142,14 @@
 
 (def search-bound 400)
 
-(def host-of {"jvm112" "clj-1.12" "bb" "bb" "js" "cljs" "nbb" "nbb"})
+(def host-of {"jvm112" "clj-1.12" "jvm113" "clj-1.13" "bb" "bb" "js" "cljs" "nbb" "nbb"})
 
 (def ^:dynamic *results-dir* "results")
 
-(defn- read-claims
+(defn read-claims
   "{id claim} of `host`: results/raw/HOST.run1.out when present, else the committed
-   results/results.edn."
+   results/results.edn; a run that hit a resource limit is {:resource-limit true}
+   (verdict/host-claim)."
   [host]
   (let [rd #(binding [*read-eval* false] (clojure.edn/read-string {:default tagged-literal} %))
         committed (let [f (java.io.File. (str *results-dir* "/results.edn"))]
@@ -136,14 +160,14 @@
                                      :when (:id m)
                                      g (:groups m)
                                      :when (some #{host} (:hosts g))]
-                                 [(:id m) (:claim g)]))))
+                                 [(:id m) (verdict/host-claim (:claim g) (get (:detail g) host))]))))
         raw (let [f (java.io.File. (str *results-dir* "/raw/" host ".run1.out"))]
               (when (.exists f)
                 (into {} (for [line (clojure.string/split-lines (slurp f))
                                :when (clojure.string/starts-with? line "CLJHOSTS ")
                                :let [m (rd (subs line 9))]
                                :when (and (:id m) (:claim m))]
-                           [(:id m) (:claim m)]))))]
+                           [(:id m) (verdict/host-claim (:claim m) (:detail m))]))))]
     (merge committed raw)))
 
 (defn- recording-oracle
@@ -153,9 +177,15 @@
    (fn [t] (swap! rec update :keys #(if (some #{t} %) % (conj (or % []) t))) (get (:hash choice) t 0))
    (fn [q] (swap! rec update :lits #(if (some #{q} %) % (conj (or % []) q))) (get (:lit choice) q 0))))
 
+(def ^:dynamic *fuel*
+  "Moves per top-level form of a probe (exhausted: no claim). The report uses the evaluator's
+   default; the module's corpus gate a smaller budget, to bound its time (it then checks a
+   subset of the report's claims)."
+  ev/default-fuel)
+
 (defn- run-with [s entry choice]
   (let [rec (atom {})
-        [o s2] (try (ev/run-probe (assoc s :orc (recording-oracle choice rec)) entry)
+        [o s2] (try (ev/run-probe (assoc s :orc (recording-oracle choice rec)) entry :fuel *fuel*)
                     (catch Throwable e [{:runner-error (str e)} s]))
         out (if (:runner-error o) o (outcome o))]
     {:out out :s (assoc s2 :orc (:orc s)) :rec @rec}))
@@ -254,12 +284,12 @@
       (let [ks (:keys rec0) qs (:lits rec0)
             sizes (when (seq qs)
                     (lit-sizes (update s :env #(assoc % :interned (atom @(:interned %)) :dynamic (atom @(:dynamic %)))) entry))
-            lit-exhaustive? (or (empty? qs) (and (= 1 (count sizes)) (<= (first sizes) 4) (<= (count qs) 2)))
+            lit-n (if (seq sizes) (apply max sizes) 0)
+            lit-exhaustive? (or (empty? qs) (and (<= lit-n 4) (<= (Math/pow (fact lit-n) (count qs)) 216)))
             hash-exhaustive? (<= (count ks) 4)
             hash-cands (if hash-exhaustive? (weak-orders ks) (cons {} (hash-candidates ks h)))
             lit-cands (if (and (seq qs) lit-exhaustive?)
-                        (let [n (first sizes)]
-                          (reduce (fn [acc q] (for [c acc i (range (fact n))] (assoc c q i))) [{}] qs))
+                        (reduce (fn [acc q] (for [c acc i (range (fact lit-n))] (assoc c q i))) [{}] qs)
                         [{}])
             initial (for [hc hash-cands lc lit-cands] {:hash hc :lit lc})]
         (loop [queue (vec initial) seen #{} runs 0 complete? (and hash-exhaustive? lit-exhaustive?)]
@@ -287,33 +317,49 @@
                                        (assoc-in c [:lit q] (perm->index (mapv #(nth p %) sigma)))))]
                       (recur (into (subvec queue 1) (remove seen repaired)) (conj seen c) (inc runs) complete?))))))))))))
 
+(def max-depth
+  "The resource bound of the model runs (ansatz.clj-core.eval/*max-depth*, D14): an evaluation
+   context nesting more control terms than this (a non-tail recursion some thousands deep, which
+   overflows the hosts' stacks) ends the run exhausted, no claim."
+  1500)
+
+(defn run-corpus
+  "Run the corpus files under `profile` (\"jvm112\", \"jvm113\", \"bb\", \"js\", \"nbb\"), one session for all
+   of them, calling `emit` on each probe's result line ({:id :host :claim :detail})."
+  [profile files emit]
+  (binding [ev/*host* (keyword profile)
+            ev/*max-depth* max-depth]
+    (let [host (str "model-" profile)
+          s0 (ev/session (keyword profile) scratch-ns)
+          claims (read-claims (host-of profile))]
+      (reduce
+       (fn [s path]
+         (reduce
+          (fn [s entry]
+            (if-not (and (map? entry) (:id entry))
+              s
+              (let [base {:id (:id entry) :host host}
+                    t0 (System/nanoTime)
+                    [out s2 orc] (cond
+                                   (contains? entry :src)
+                                   [(outcome {:outside "a reader probe (the reader is not modelled)" :cause :outside/reader}) s]
+                                   ;; syntax-quote is expanded by the reader: the model reads with 1.12's
+                                   (and (not= profile "jvm112") (some-> (::text entry) (.contains "`")))
+                                   [(outcome {:outside "syntax-quote, expanded by the 1.12 reader, not this host's" :cause :outside/reader-host}) s]
+                                   :else
+                                   (search s (dissoc entry ::text)
+                                           (let [h (get claims (:id entry))] (when-not (:resource-limit h) h))))]
+                (emit (cond-> (-> (merge base out)
+                                  (assoc-in [:detail :ms] (Math/round (/ (- (System/nanoTime) t0) 1e6))))
+                        orc (assoc-in [:detail :oracle] orc)))
+                s2)))
+          s (read-corpus path (features profile))))
+       s0 files)
+      nil)))
+
 (defn run-profile! [profile files]
-  (let [host (str "model-" profile)
-        s0 (ev/session (keyword profile) scratch-ns)
-        claims (read-claims (host-of profile))]
-    (reduce
-     (fn [s path]
-       (reduce
-        (fn [s entry]
-          (if-not (and (map? entry) (:id entry))
-            s
-            (let [base {:id (:id entry) :host host}
-                  t0 (System/nanoTime)
-                  [out s2 orc] (cond
-                                 (contains? entry :src)
-                                 [(outcome {:no-claim "a reader probe (the reader is not modelled)"}) s]
-                                 ;; syntax-quote is expanded by the reader: the model reads with 1.12's
-                                 (and (not= profile "jvm112") (some-> (::text entry) (.contains "`")))
-                                 [(outcome {:no-claim "syntax-quote, expanded by the 1.12 reader, not this host's"}) s]
-                                 :else
-                                 (search s (dissoc entry ::text) (get claims (:id entry))))]
-              (norm/emit! (cond-> (-> (merge base out)
-                                      (assoc-in [:detail :ms] (Math/round (/ (- (System/nanoTime) t0) 1e6))))
-                            orc (assoc-in [:detail :oracle] orc)))
-              s2)))
-        s (read-corpus path (features profile))))
-     s0 files)
-    (norm/emit! {:done true :host host :version {:clojure (clojure-version) :cljcore "S3"}})))
+  (run-corpus profile files norm/emit!)
+  (norm/emit! {:done true :host (str "model-" profile) :version {:clojure (clojure-version) :cljcore "S4b+D26"}}))
 
 (defn -main [& args]
   (let [[profiles [_ & files]] (split-with #(not= "--" %) args)]
